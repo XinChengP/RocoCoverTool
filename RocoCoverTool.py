@@ -1,0 +1,2802 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+洛克封面工具
+=============
+
+把洛克王国宠物/场景 SWF 里的每个 Sprite 动画解包成矢量 SVG，
+在界面里逐帧预览，再按指定尺寸导出透明 PNG。
+
+优点：
+  - 不再需要「硕思闪客 → 导出 FLA → Animate 选帧导出」的重复点击；
+  - 3313 这类 200KB 的 SWF 全量解包约 10 秒；
+  - 6K 单帧导出约 10–15 秒，画质为矢量放大；
+  - 保留「导出 FLA」按钮，需要编辑工程时可回退到 Animate。
+
+依赖：
+  - JPEXS Free Flash Decompiler（ffdec-cli.exe）
+  - ImageMagick 7（magick.exe）
+  - Python 3.10+（自带 Tkinter）
+
+用法：
+  双击「启动.bat」，或 python RocoCoverTool.py
+  自测：python RocoCoverTool.py --selftest
+"""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tkinter as tk
+import zlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from pathlib import Path
+from statistics import median
+from tkinter import filedialog, messagebox, ttk
+from tkinter.scrolledtext import ScrolledText
+
+
+APP_TITLE = "洛克封面工具"
+APP_VERSION = "1.0"
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = BASE_DIR / "config.json"
+CACHE_DIR = BASE_DIR / "cache"
+EXPORT_DIR = BASE_DIR / "导出"
+PREVIEW_DIR = CACHE_DIR / "preview"
+MAX_TARGET = 8192
+MIN_TARGET = 256
+CREATE_NO_WINDOW = 0x08000000
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+FRAME_RE = re.compile(r"Exported frame\s+(\d+)\s*/\s*(\d+)")
+SPRITE_DIR_RE = re.compile(r"^DefineSprite_(\d+)(?:_(.+))?$")
+INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+FILTER_BLOCK_RE = re.compile(r"<filter[^>]*>.*?</filter>", re.DOTALL)
+FILTER_ATTR_RE = re.compile(r'filter="url\(#[^"]*\)"')
+STRIP_LOCK = threading.Lock()
+
+
+# ---------------------------------------------------------------------------
+# 小工具
+# ---------------------------------------------------------------------------
+
+def set_dpi_awareness() -> None:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text).replace("\r", "").strip()
+
+
+def safe_name(value: str, maxlen: int = 60) -> str:
+    value = INVALID_FILENAME_RE.sub("_", str(value)).strip(" ._")
+    value = re.sub(r"\s+", "_", value)
+    value = value[:maxlen].rstrip(" ._")
+    return value or "unnamed"
+
+
+def human_size(num: float) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if num < 1024 or unit == "TB":
+            return f"{num:.1f} {unit}" if unit != "B" else f"{int(num)} B"
+        num /= 1024
+    return f"{num:.1f} TB"
+
+
+def frame_sort_key(path: Path):
+    if path.stem.isdigit():
+        return (0, int(path.stem))
+    return (1, path.name.lower())
+
+
+def read_swf_frame_rate(swf: Path) -> float:
+    """读取 SWF 头部帧率；失败时按 24fps。"""
+    try:
+        data = Path(swf).read_bytes()
+        sig = data[:3]
+        if sig == b"CWS":
+            body = zlib.decompress(data[8:])
+        elif sig == b"FWS":
+            body = data[8:]
+        else:
+            return 24.0
+        nbits = body[0] >> 3
+        total_bits = 5 + 4 * nbits
+        offset = (total_bits + 7) // 8
+        rate = int.from_bytes(body[offset:offset + 2], "little") / 256.0
+        if 1.0 <= rate <= 60.0:
+            return rate
+    except Exception:
+        pass
+    return 24.0
+
+
+def make_stripped_svg(src: Path, out_dir: Path) -> Path:
+    """生成去掉 SVG filter 的副本，用于快速预览/快速导出。
+
+    FFDec 会为每个图形生成 feGaussianBlur 滤镜，librsvg 渲染这些滤镜
+    比普通矢量慢几十倍；去掉后画面仍可见，只是少了发光/阴影。
+    """
+    src = Path(src)
+    stat = src.stat()
+    key = hashlib.md5(
+        f"{src}|{stat.st_mtime_ns}|{stat.st_size}".encode("utf-8")
+    ).hexdigest()
+    dst_dir = Path(out_dir)
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_dir / f"{key}.svg"
+
+    with STRIP_LOCK:
+        if dst.exists() and dst.stat().st_mtime_ns >= stat.st_mtime_ns:
+            return dst
+        text = src.read_text(encoding="utf-8", errors="ignore")
+        text = FILTER_BLOCK_RE.sub("", text)
+        text = FILTER_ATTR_RE.sub("", text)
+        dst.write_text(text, encoding="utf-8")
+    return dst
+
+
+def creation_flags() -> int:
+    return CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
+# ---------------------------------------------------------------------------
+# 工具路径检测
+# ---------------------------------------------------------------------------
+
+def detect_ffdec() -> str:
+    for name in ("ffdec-cli.exe", "ffdec-cli"):
+        found = shutil.which(name)
+        if found:
+            return found
+    candidates = []
+    for drive in ("W:", "C:", "D:", "E:"):
+        candidates.extend([
+            Path(f"{drive}/Program Files (x86)/FFDec/ffdec-cli.exe"),
+            Path(f"{drive}/Program Files/FFDec/ffdec-cli.exe"),
+            Path(f"{drive}/FFDec/ffdec-cli.exe"),
+        ])
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return ""
+
+
+def detect_magick() -> str:
+    for name in ("magick.exe", "magick"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for base in (Path("W:/Program Files"), Path("C:/Program Files"),
+                 Path("D:/Program Files"), Path("E:/Program Files")):
+        if not base.exists():
+            continue
+        try:
+            for candidate in base.glob("ImageMagick-*/magick.exe"):
+                if candidate.is_file():
+                    return str(candidate)
+        except OSError:
+            continue
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# 配置
+# ---------------------------------------------------------------------------
+
+class Config:
+    DEFAULTS = {
+        "ffdec": "",
+        "magick": "",
+        "output_dir": str(EXPORT_DIR),
+        "output_mode": "source",
+        "source_subdir": "导出",
+        "cache_dir": str(CACHE_DIR),
+        "target_size": 4096,
+        "trim": True,
+        "last_dir": str(Path.home()),
+    }
+
+    def __init__(self):
+        self.data = dict(self.DEFAULTS)
+        self.load()
+
+    def load(self) -> None:
+        if CONFIG_PATH.exists():
+            try:
+                loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    self.data.update(loaded)
+            except Exception:
+                pass
+
+        for key in ("ffdec", "magick"):
+            path = self.data.get(key) or ""
+            if path and not Path(path).is_file():
+                self.data[key] = ""
+        if not self.data.get("ffdec"):
+            self.data["ffdec"] = detect_ffdec()
+        if not self.data.get("magick"):
+            self.data["magick"] = detect_magick()
+
+        for key, fallback in (("output_dir", EXPORT_DIR), ("cache_dir", CACHE_DIR)):
+            value = Path(str(self.data.get(key) or fallback))
+            if not value.is_absolute():
+                value = BASE_DIR / value
+            self.data[key] = str(value)
+
+        try:
+            self.data["target_size"] = int(self.data.get("target_size", 4096))
+        except Exception:
+            self.data["target_size"] = 4096
+        self.data["trim"] = bool(self.data.get("trim", True))
+        mode = str(self.data.get("output_mode", "source")).lower()
+        self.data["output_mode"] = mode if mode in ("source", "custom") else "source"
+        subdir = str(self.data.get("source_subdir", "导出")).strip() or "导出"
+        self.data["source_subdir"] = subdir
+        last = Path(str(self.data.get("last_dir") or Path.home()))
+        self.data["last_dir"] = str(last if last.exists() else Path.home())
+
+    def save(self) -> None:
+        try:
+            CONFIG_PATH.write_text(
+                json.dumps(self.data, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def get(self, key: str, default=None):
+        return self.data.get(key, self.DEFAULTS.get(key, default))
+
+    def set(self, key: str, value) -> None:
+        self.data[key] = value
+
+
+# ---------------------------------------------------------------------------
+# FFDec / ImageMagick 封装
+# ---------------------------------------------------------------------------
+
+class Toolchain:
+    def __init__(self, cfg: Config):
+        self.ffdec = cfg.get("ffdec", "") or ""
+        self.magick = cfg.get("magick", "") or ""
+        self.current_proc: subprocess.Popen | None = None
+        self._proc_lock = threading.Lock()
+
+    @property
+    def ffdec_ok(self) -> bool:
+        return bool(self.ffdec and Path(self.ffdec).is_file())
+
+    @property
+    def magick_ok(self) -> bool:
+        return bool(self.magick and Path(self.magick).is_file())
+
+    @property
+    def ready(self) -> bool:
+        return self.ffdec_ok and self.magick_ok
+
+    # -- 进程 ---------------------------------------------------------
+
+    def _kill_proc(self, proc: subprocess.Popen) -> None:
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    capture_output=True,
+                    creationflags=creation_flags(),
+                    timeout=10,
+                )
+            else:
+                proc.terminate()
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def terminate_current(self) -> None:
+        with self._proc_lock:
+            proc = self.current_proc
+        if proc is not None:
+            self._kill_proc(proc)
+
+    def run_command(self, cmd: list[str], on_line=None, cancel: threading.Event | None = None,
+                    timeout: float | None = None) -> tuple[int, list[str]]:
+        """运行命令并实时回调输出行；支持取消。返回 (returncode, 最后若干行)。"""
+        lines: list[str] = []
+        if cancel is not None and cancel.is_set():
+            return -999, ["已取消"]
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=creation_flags(),
+            )
+        except Exception as exc:
+            return -1, [f"无法启动进程：{exc}"]
+
+        with self._proc_lock:
+            self.current_proc = proc
+
+        line_queue: queue.Queue = queue.Queue()
+
+        def _reader():
+            try:
+                assert proc.stdout is not None
+                for raw in proc.stdout:
+                    line_queue.put(raw)
+            except Exception:
+                pass
+            finally:
+                line_queue.put(None)
+
+        reader = threading.Thread(target=_reader, daemon=True)
+        reader.start()
+
+        started = time.time()
+        cancelled = False
+        while True:
+            if cancel is not None and cancel.is_set():
+                cancelled = True
+                self._kill_proc(proc)
+                break
+            if timeout is not None and time.time() - started > timeout:
+                self._kill_proc(proc)
+                lines.append("命令超时，已终止")
+                break
+            try:
+                raw = line_queue.get(timeout=0.2)
+            except queue.Empty:
+                if proc.poll() is not None:
+                    break
+                continue
+            if raw is None:
+                break
+            clean = strip_ansi(raw)
+            if clean:
+                lines.append(clean)
+                if len(lines) > 200:
+                    lines = lines[-200:]
+                if on_line is not None:
+                    try:
+                        on_line(clean)
+                    except Exception:
+                        pass
+
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        with self._proc_lock:
+            self.current_proc = None
+
+        if cancelled:
+            return -999, lines[-40:]
+        code = proc.returncode if proc.returncode is not None else -1
+        return code, lines[-40:]
+
+    def run_capture(self, cmd: list[str], timeout: float = 60) -> tuple[int, str, str]:
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                creationflags=creation_flags(),
+            )
+            return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+        except Exception as exc:
+            return -1, "", str(exc)
+
+    # -- 版本 ---------------------------------------------------------
+
+    def probe_ffdec(self) -> str:
+        if not self.ffdec_ok:
+            return "未找到 ffdec-cli.exe"
+        code, out, err = self.run_capture([self.ffdec, "-help"], timeout=30)
+        for line in out.splitlines():
+            clean = strip_ansi(line)
+            if "JPEXS" in clean:
+                return clean
+        return strip_ansi((out or err).splitlines()[0] if (out or err) else "未知版本")
+
+    def probe_magick(self) -> str:
+        if not self.magick_ok:
+            return "未找到 magick.exe"
+        code, out, err = self.run_capture([self.magick, "-version"], timeout=20)
+        first = strip_ansi(out.splitlines()[0]) if out else strip_ansi(err.splitlines()[0] if err else "未知版本")
+        return first
+
+    # -- 解包 ---------------------------------------------------------
+
+    def export_svg(self, swf: Path, out_dir: Path, on_line=None,
+                   cancel: threading.Event | None = None) -> tuple[bool, str]:
+        if not self.ffdec_ok:
+            return False, "未配置 FFDec（ffdec-cli.exe）"
+
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for child in out_dir.iterdir():
+            try:
+                if child.is_dir():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+            except OSError:
+                pass
+
+        cmd = [
+            self.ffdec,
+            "-config", "export.zoom=1",
+            "-format", "sprite:svg",
+            "-export", "sprite",
+            str(out_dir),
+            str(swf),
+        ]
+        code, lines = self.run_command(cmd, on_line=on_line, cancel=cancel)
+
+        if code == -999:
+            return False, "已取消"
+        if code != 0:
+            return False, "FFDec 退出码 %s\n%s" % (code, "\n".join(lines[-12:]))
+
+        has_sprite = any(
+            child.is_dir() and child.name.startswith("DefineSprite_")
+            for child in out_dir.iterdir()
+        )
+        if not has_sprite:
+            return False, "没有生成任何 DefineSprite 目录\n" + "\n".join(lines[-12:])
+        return True, "OK"
+
+    def export_fla(self, swf: Path, out_dir: Path, on_line=None,
+                   cancel: threading.Event | None = None) -> tuple[bool, str]:
+        if not self.ffdec_ok:
+            return False, "未配置 FFDec（ffdec-cli.exe）"
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        cmd = [
+            self.ffdec,
+            "-config", "export.zoom=1,openFolderAfterFlaExport=false",
+            "-format", "fla:cc",
+            "-export", "fla",
+            str(out_dir),
+            str(swf),
+        ]
+        code, lines = self.run_command(cmd, on_line=on_line, cancel=cancel)
+        if code == -999:
+            return False, "已取消"
+        if code != 0:
+            return False, "FFDec 退出码 %s\n%s" % (code, "\n".join(lines[-12:]))
+
+        fla_files = list(out_dir.glob("*.fla"))
+        if not fla_files:
+            return False, "没有生成 .fla 文件\n" + "\n".join(lines[-12:])
+        return True, str(fla_files[0])
+
+    # -- 尺寸 / 渲染 --------------------------------------------------
+
+    @staticmethod
+    def _svg_canvas_size(svg: Path) -> tuple[int, int]:
+        try:
+            head = svg.read_text(encoding="utf-8", errors="ignore")[:4096]
+            wm = re.search(r'width="([0-9.]+)(?:px)?"', head)
+            hm = re.search(r'height="([0-9.]+)(?:px)?"', head)
+            if wm and hm:
+                width = max(1, int(round(float(wm.group(1)))))
+                height = max(1, int(round(float(hm.group(1)))))
+                return width, height
+        except Exception:
+            pass
+        return 1, 1
+
+    def native_size(self, svg: Path, trim: bool = True) -> tuple[int, int]:
+        if not self.magick_ok:
+            return (1, 1)
+        cmd = [self.magick, "-background", "none", str(svg)]
+        if trim:
+            cmd += ["-trim", "+repage"]
+        cmd += ["-format", "%w %h", "info:"]
+        code, out, err = self.run_capture(cmd, timeout=90)
+        if code == 0 and out:
+            numbers = re.findall(r"\d+", out)
+            if len(numbers) >= 2:
+                return max(1, int(numbers[0])), max(1, int(numbers[1]))
+        return self._svg_canvas_size(svg)
+
+    def render_preview(self, svg: Path, out_png: Path, max_px: int = 480) -> tuple[bool, str]:
+        if not self.magick_ok:
+            return False, "未配置 ImageMagick（magick.exe）"
+        out_png = Path(out_png)
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            self.magick,
+            "-background", "none",
+            str(svg),
+            "-trim", "+repage",
+            "-resize", f"{max_px}x{max_px}",
+            "-depth", "8",
+            str(out_png),
+        ]
+        code, out, err = self.run_capture(cmd, timeout=90)
+        if code != 0 or not out_png.exists() or out_png.stat().st_size == 0:
+            return False, (err or out or "渲染失败").splitlines()[0][:300]
+        return True, "OK"
+
+    def trim_bbox(self, svg: Path, work_px: int = 200) -> tuple[int, int, int, int] | None:
+        """在低分辨率下取得画面内容包围盒（返回 宽,高,x,y，单位是渲染像素）。"""
+        if not self.magick_ok:
+            return None
+        cmd = [
+            self.magick,
+            "-background", "none",
+            str(svg),
+            "-resize", f"{work_px}x{work_px}",
+            "-trim",
+            "-format", "%w %h %X %Y",
+            "info:",
+        ]
+        code, out, err = self.run_capture(cmd, timeout=60)
+        if code != 0 or not out:
+            return None
+        match = re.search(r"(\d+)\s+(\d+)\s+([+-]?\d+)\s+([+-]?\d+)", out)
+        if not match:
+            return None
+        return (int(match.group(1)), int(match.group(2)),
+                int(match.group(3)), int(match.group(4)))
+
+    def render_playback_frame(self, svg: Path, out_png: Path, percent: float,
+                              crop_w: int, crop_h: int, crop_x: int, crop_y: int
+                              ) -> tuple[bool, str]:
+        """按固定裁剪窗口渲染播放帧，保证所有帧尺寸/位置一致。"""
+        if not self.magick_ok:
+            return False, "未配置 ImageMagick（magick.exe）"
+        out_png = Path(out_png)
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            self.magick,
+            "-background", "none",
+            str(svg),
+            "-resize", f"{percent:.4f}%",
+            "-crop", f"{crop_w}x{crop_h}+{crop_x}+{crop_y}",
+            "+repage",
+            "-background", "none",
+            "-extent", f"{crop_w}x{crop_h}",
+            "-depth", "8",
+            str(out_png),
+        ]
+        code, out, err = self.run_capture(cmd, timeout=120)
+        if code != 0 or not out_png.exists() or out_png.stat().st_size == 0:
+            return False, (err or out or "渲染失败").splitlines()[0][:300]
+        return True, "OK"
+
+    def render_export(self, svg: Path, out_png: Path, target: int,
+                      trim: bool = True) -> tuple[bool, tuple[int, int], str]:
+        if not self.magick_ok:
+            return False, (0, 0), "未配置 ImageMagick（magick.exe）"
+
+        target = max(MIN_TARGET, min(MAX_TARGET, int(target)))
+        native_w, native_h = self.native_size(svg, trim=trim)
+        long_edge = max(native_w, native_h)
+        if long_edge <= 0:
+            return False, (0, 0), "无法读取画面尺寸"
+        percent = target / long_edge * 100.0
+
+        out_png = Path(out_png)
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            self.magick,
+            "-background", "none",
+            str(svg),
+            "-resize", f"{percent:.4f}%",
+        ]
+        if trim:
+            cmd += ["-trim", "+repage"]
+        cmd += ["-resize", f"{target}x{target}"]
+        cmd += ["-depth", "8", str(out_png)]
+
+        code, out, err = self.run_capture(cmd, timeout=600)
+        if code != 0 or not out_png.exists() or out_png.stat().st_size == 0:
+            return False, (0, 0), (err or out or "导出失败").splitlines()[0][:300]
+
+        code2, dims, err2 = self.run_capture(
+            [self.magick, "identify", "-format", "%wx%h", str(out_png)],
+            timeout=30,
+        )
+        width = height = 0
+        if code2 == 0:
+            match = re.match(r"(\d+)x(\d+)", dims)
+            if match:
+                width, height = int(match.group(1)), int(match.group(2))
+        return True, (width, height), "OK"
+
+
+# ---------------------------------------------------------------------------
+# 缓存 / 动画模型
+# ---------------------------------------------------------------------------
+
+def cache_dir_for(swf: Path, cache_root: Path) -> Path:
+    stat = swf.stat()
+    digest = hashlib.md5(f"{stat.st_size}:{stat.st_mtime_ns}".encode("utf-8")).hexdigest()[:8]
+    return Path(cache_root) / f"{safe_name(swf.stem, 40)}_{digest}"
+
+
+@dataclass
+class SpriteAnimation:
+    sprite_id: int
+    label: str
+    path: Path
+    frames: list[Path]
+
+    @property
+    def display_name(self) -> str:
+        return self.label if self.label else f"#{self.sprite_id}"
+
+    @property
+    def file_label(self) -> str:
+        base = self.label.split(".")[-1] if self.label else f"sprite{self.sprite_id}"
+        return safe_name(base, 50)
+
+    @classmethod
+    def scan(cls, svg_root: Path) -> list["SpriteAnimation"]:
+        animations: list[SpriteAnimation] = []
+        svg_root = Path(svg_root)
+        if not svg_root.is_dir():
+            return animations
+        for child in sorted(svg_root.iterdir(), key=lambda p: p.name.lower()):
+            if not child.is_dir():
+                continue
+            match = SPRITE_DIR_RE.match(child.name)
+            if not match:
+                continue
+            sprite_id = int(match.group(1))
+            label = (match.group(2) or "").strip()
+            frames = sorted(
+                (p for p in child.iterdir() if p.is_file() and p.suffix.lower() == ".svg"),
+                key=frame_sort_key,
+            )
+            if not frames:
+                continue
+            animations.append(cls(sprite_id, label, child, frames))
+        return animations
+
+    @staticmethod
+    def sort_key(anim: "SpriteAnimation"):
+        return (0 if anim.label else 1, anim.label.lower(), anim.sprite_id)
+
+    @staticmethod
+    def default_score(anim: "SpriteAnimation"):
+        label = anim.label.lower()
+        if "spirit" in label:
+            rank = 0
+        elif any(k in label for k in ("appear", "stand", "idle", "wait", "normal", "walk")):
+            rank = 1
+        elif "attack" in label:
+            rank = 2
+        elif anim.label:
+            rank = 3
+        else:
+            rank = 4
+        return (rank, -len(anim.frames), label)
+
+
+@dataclass
+class SwfJob:
+    path: Path
+    cache_dir: Path
+    svg_dir: Path
+    animations: list[SpriteAnimation] = field(default_factory=list)
+    status: str = "待解包"
+    progress: str = ""
+    frame_rate: float = 24.0
+
+    @property
+    def meta_path(self) -> Path:
+        return self.cache_dir / "meta.json"
+
+    @property
+    def frame_count(self) -> int:
+        return sum(len(a.frames) for a in self.animations)
+
+    def is_cached(self) -> bool:
+        if not self.meta_path.is_file() or not self.svg_dir.is_dir():
+            return False
+        try:
+            meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            stat = self.path.stat()
+            return (
+                int(meta.get("size", -1)) == stat.st_size
+                and int(meta.get("mtime_ns", -1)) == stat.st_mtime_ns
+                and int(meta.get("animations", 0)) > 0
+            )
+        except Exception:
+            return False
+
+    def scan(self) -> list[SpriteAnimation]:
+        self.animations = SpriteAnimation.scan(self.svg_dir)
+        return self.animations
+
+    def save_meta(self) -> None:
+        try:
+            stat = self.path.stat()
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            self.meta_path.write_text(
+                json.dumps({
+                    "source": str(self.path),
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                    "animations": len(self.animations),
+                    "frames": self.frame_count,
+                    "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                }, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+
+def make_job(swf: Path, cache_root: Path) -> SwfJob:
+    cdir = cache_dir_for(swf, cache_root)
+    return SwfJob(
+        path=Path(swf),
+        cache_dir=cdir,
+        svg_dir=cdir / "svg",
+        frame_rate=read_swf_frame_rate(swf),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 预览线程
+# ---------------------------------------------------------------------------
+
+class PreviewManager:
+    """单线程预览渲染，自动丢弃排队中的旧请求，只保留最新一帧。"""
+
+    def __init__(self, app, tool: Toolchain, cache_root: Path):
+        self.app = app
+        self.tool = tool
+        self.dir = Path(cache_root) / "preview"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.q: queue.Queue = queue.Queue(maxsize=1)
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def request(self, svg: Path, token: str, max_px: int = 480,
+                use_filters: bool = False) -> None:
+        while True:
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            self.q.put_nowait((Path(svg), token, max_px, bool(use_filters)))
+        except queue.Full:
+            pass
+
+    def _loop(self) -> None:
+        while True:
+            try:
+                item = self.q.get()
+            except Exception:
+                return
+            if item is None:
+                return
+            svg, token, max_px, use_filters = item
+            try:
+                stat = svg.stat()
+                render_svg = svg
+                if not use_filters:
+                    render_svg = make_stripped_svg(svg, self.dir / "stripped")
+                stat = render_svg.stat()
+                key = hashlib.md5(
+                    f"{render_svg}|{stat.st_mtime_ns}|{stat.st_size}|{max_px}|{use_filters}".encode("utf-8")
+                ).hexdigest()
+                out = self.dir / f"{key}.png"
+                if not out.exists() or out.stat().st_mtime_ns < stat.st_mtime_ns:
+                    ok, msg = self.tool.render_preview(render_svg, out, max_px)
+                    if not ok:
+                        raise RuntimeError(msg)
+                try:
+                    native = self.tool.native_size(render_svg, trim=True)
+                except Exception:
+                    native = (0, 0)
+                self.app.post(("preview", token, str(out), native, ""))
+            except Exception as exc:
+                self.app.post(("preview", token, "", (0, 0), str(exc)))
+
+
+# ---------------------------------------------------------------------------
+# 工作线程
+# ---------------------------------------------------------------------------
+
+class ExtractWorker(threading.Thread):
+    def __init__(self, app, tool: Toolchain, jobs: list[SwfJob], stop_event: threading.Event,
+                 reuse_cache: bool = True, load_after: SwfJob | None = None):
+        super().__init__(daemon=True)
+        self.app = app
+        self.tool = tool
+        self.jobs = jobs
+        self.stop_event = stop_event
+        self.reuse_cache = reuse_cache
+        self.load_after = load_after
+
+    def _line(self, job: SwfJob, line: str) -> None:
+        match = FRAME_RE.search(line)
+        if match:
+            self.app.post(("job_state", job, "解包中", f"{match.group(1)}/{match.group(2)}"))
+        else:
+            self.app.post(("log", line))
+
+    def run(self) -> None:
+        total = len(self.jobs)
+        done = 0
+        canceled = False
+        for index, job in enumerate(self.jobs, 1):
+            if self.stop_event.is_set():
+                canceled = True
+                break
+
+            self.app.post(("job_state", job, "解包中", ""))
+            self.app.post(("batch_progress", index - 1, total, job.path.name))
+
+            if self.reuse_cache and job.is_cached():
+                job.scan()
+                job.status = f"已缓存 {len(job.animations)}"
+                job.progress = ""
+                self.app.post(("job_done", job, True, f"已缓存 · {len(job.animations)} 动画 / {job.frame_count} 帧"))
+                done += 1
+                continue
+
+            try:
+                job.meta_path.unlink(missing_ok=True)
+                ok, msg = self.tool.export_svg(
+                    job.path, job.svg_dir,
+                    on_line=lambda line, j=job: self._line(j, line),
+                    cancel=self.stop_event,
+                )
+            except Exception as exc:
+                ok, msg = False, str(exc)
+
+            if self.stop_event.is_set():
+                job.status = "已停止"
+                job.progress = ""
+                self.app.post(("job_done", job, False, "已停止"))
+                canceled = True
+                break
+
+            if ok:
+                job.scan()
+                if not job.animations:
+                    job.status = "失败 · 无动画"
+                    self.app.post(("job_done", job, False, "没有解析到动画"))
+                else:
+                    job.save_meta()
+                    job.status = f"完成 {len(job.animations)}/{job.frame_count}"
+                    job.progress = ""
+                    self.app.post(("job_done", job, True,
+                                   f"完成 · {len(job.animations)} 动画 / {job.frame_count} 帧"))
+                    done += 1
+            else:
+                job.status = "失败"
+                job.progress = ""
+                self.app.post(("job_done", job, False, msg))
+
+        self.app.post(("batch_done", self.load_after, canceled, done, total))
+
+
+class ExportWorker(threading.Thread):
+    def __init__(self, app, tool: Toolchain, tasks: list[tuple[Path, Path]],
+                 target: int, trim: bool, stop_event: threading.Event,
+                 use_filters: bool = True, strip_dir: Path | None = None):
+        super().__init__(daemon=True)
+        self.app = app
+        self.tool = tool
+        self.tasks = tasks
+        self.target = target
+        self.trim = trim
+        self.stop_event = stop_event
+        self.use_filters = use_filters
+        self.strip_dir = strip_dir
+
+    def _prepare(self, svg: Path) -> Path:
+        if self.use_filters or self.strip_dir is None:
+            return svg
+        return make_stripped_svg(svg, self.strip_dir)
+
+    def _render(self, svg: Path, out_png: Path):
+        return self.tool.render_export(
+            self._prepare(svg), out_png, self.target, self.trim
+        )
+
+    def run(self) -> None:
+        total = len(self.tasks)
+        success = 0
+
+        if total <= 1:
+            for index, (svg, out_png) in enumerate(self.tasks, 1):
+                if self.stop_event.is_set():
+                    break
+                self.app.post(("export_progress", index - 1, total, Path(out_png).name))
+                ok, dims, msg = self._render(svg, out_png)
+                if ok:
+                    success += 1
+                    self.app.post(("log", f"已导出 {Path(out_png).name}  {dims[0]}×{dims[1]}"))
+                else:
+                    self.app.post(("log", f"导出失败 {Path(out_png).name}: {msg}"))
+            self.app.post(("export_done", success, total, self.stop_event.is_set()))
+            return
+
+        # 多帧导出时并行跑 ImageMagick；高分辨率限制并发，避免内存爆掉。
+        cpu = os.cpu_count() or 2
+        if self.target <= 4096:
+            workers = min(4, cpu)
+        elif self.target <= 6000:
+            workers = min(2, cpu)
+        else:
+            workers = 1
+
+        done = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(self._render, svg, out_png):
+                (svg, out_png)
+                for svg, out_png in self.tasks
+            }
+            for future in as_completed(futures):
+                if self.stop_event.is_set():
+                    for pending in futures:
+                        pending.cancel()
+                done += 1
+                svg, out_png = futures[future]
+                try:
+                    ok, dims, msg = future.result()
+                except Exception as exc:
+                    ok, dims, msg = False, (0, 0), str(exc)
+                if ok:
+                    success += 1
+                    self.app.post(("log", f"已导出 {Path(out_png).name}  {dims[0]}×{dims[1]}"))
+                else:
+                    self.app.post(("log", f"导出失败 {Path(out_png).name}: {msg}"))
+                self.app.post(("export_progress", done, total, Path(out_png).name))
+
+        self.app.post(("export_done", success, total, self.stop_event.is_set()))
+
+
+class FlaWorker(threading.Thread):
+    def __init__(self, app, tool: Toolchain, swf: Path, out_dir: Path,
+                 stop_event: threading.Event):
+        super().__init__(daemon=True)
+        self.app = app
+        self.tool = tool
+        self.swf = swf
+        self.out_dir = out_dir
+        self.stop_event = stop_event
+
+    def run(self) -> None:
+        self.app.post(("log", f"开始导出 FLA：{self.swf.name}（可能需要数分钟）"))
+        ok, msg = self.tool.export_fla(
+            self.swf, self.out_dir,
+            on_line=lambda line: self.app.post(("log", line)),
+            cancel=self.stop_event,
+        )
+        self.app.post(("fla_done", ok, self.out_dir, msg))
+
+
+# ---------------------------------------------------------------------------
+# 主界面
+# ---------------------------------------------------------------------------
+
+class PlaybackWorker(threading.Thread):
+    """把选中动画预渲染成一组等尺寸、位置对齐的低清帧，供 Tk 连续播放。"""
+
+    def __init__(self, app, tool: Toolchain, anim: SpriteAnimation, cache_root: Path,
+                 stop_event: threading.Event, long_edge: int = 420):
+        super().__init__(daemon=True)
+        self.app = app
+        self.tool = tool
+        self.anim = anim
+        self.cache_root = Path(cache_root)
+        self.stop_event = stop_event
+        self.long_edge = long_edge
+
+    def _cache_dir(self) -> Path:
+        stat = self.anim.path.stat()
+        key = hashlib.md5(
+            f"v2|{self.anim.path}|{stat.st_mtime_ns}|{len(self.anim.frames)}|{self.long_edge}".encode("utf-8")
+        ).hexdigest()[:12]
+        return self.cache_root / "playback" / key
+
+    def _frame_paths(self, out_dir: Path) -> list[Path]:
+        return [out_dir / f"{i + 1:04d}.png" for i in range(len(self.anim.frames))]
+
+    def run(self) -> None:
+        n = len(self.anim.frames)
+        if n == 0 or self.stop_event.is_set():
+            return
+        out_dir = self._cache_dir()
+        meta_path = out_dir / "meta.json"
+        paths = self._frame_paths(out_dir)
+
+        try:
+            if meta_path.is_file():
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if (int(meta.get("count", 0)) == n
+                        and int(meta.get("long_edge", 0)) == self.long_edge
+                        and all(p.is_file() and p.stat().st_size > 0 for p in paths)):
+                    self.app.post(("playback_ready", self.anim, [str(p) for p in paths]))
+                    return
+        except Exception:
+            pass
+
+        try:
+            if out_dir.exists():
+                shutil.rmtree(out_dir, ignore_errors=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            stripped_dir = self.cache_root / "preview" / "stripped"
+
+            total_steps = n * 2
+            stripped: list[Path] = []
+            for index, frame in enumerate(self.anim.frames):
+                if self.stop_event.is_set():
+                    return
+                stripped.append(make_stripped_svg(frame, stripped_dir))
+                if index % 8 == 0 or index == n - 1:
+                    self.app.post(("playback_progress", self.anim, index + 1, total_steps))
+
+            canvas_w, canvas_h = self.tool._svg_canvas_size(self.anim.frames[0])
+            if canvas_w < 2 or canvas_h < 2:
+                canvas_w, canvas_h = 960, 560
+
+            # 先低清渲染一遍，求所有帧的联合内容包围盒；所有帧共享同一画布/变换。
+            bboxes: list[tuple[int, int, int, int]] = []
+            workers = min(4, os.cpu_count() or 2)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {
+                    pool.submit(self.tool.trim_bbox, svg, 200): svg
+                    for svg in stripped
+                }
+                done = 0
+                for future in as_completed(futures):
+                    if self.stop_event.is_set():
+                        for pending in futures:
+                            pending.cancel()
+                        return
+                    done += 1
+                    try:
+                        bbox = future.result()
+                    except Exception:
+                        bbox = None
+                    if bbox and bbox[0] > 2 and bbox[1] > 2:
+                        bboxes.append(bbox)
+                    self.app.post(("playback_progress", self.anim, n + done, total_steps))
+
+            if bboxes:
+                if canvas_w >= canvas_h:
+                    render_w = 200
+                    render_h = max(1, int(round(200 * canvas_h / canvas_w)))
+                else:
+                    render_h = 200
+                    render_w = max(1, int(round(200 * canvas_w / canvas_h)))
+                scale_x = canvas_w / render_w
+                scale_y = canvas_h / render_h
+                boxes = [
+                    (b[2] * scale_x, b[3] * scale_y,
+                     (b[2] + b[0]) * scale_x, (b[3] + b[1]) * scale_y)
+                    for b in bboxes
+                ]
+                # 使用中位数包围盒而不是并集：避免极少数大特效把镜头拉远，
+                # 让角色/主要特效在播放窗口里占更大比例。
+                cx1 = median(b[0] for b in boxes)
+                cy1 = median(b[1] for b in boxes)
+                cx2 = median(b[2] for b in boxes)
+                cy2 = median(b[3] for b in boxes)
+                mw = max(1.0, cx2 - cx1)
+                mh = max(1.0, cy2 - cy1)
+                margin = max(12.0, 0.15 * max(mw, mh))
+                bx = max(0.0, cx1 - margin)
+                by = max(0.0, cy1 - margin)
+                bx2 = min(float(canvas_w), cx2 + margin)
+                by2 = min(float(canvas_h), cy2 + margin)
+                bw = max(1, int(round(bx2 - bx)))
+                bh = max(1, int(round(by2 - by)))
+                bx = max(0, min(canvas_w - bw, int(round(bx))))
+                by = max(0, min(canvas_h - bh, int(round(by))))
+            else:
+                bx, by, bw, bh = 0, 0, canvas_w, canvas_h
+
+            percent = self.long_edge / max(bw, bh) * 100.0
+            out_w = max(1, int(round(bw * percent / 100.0)))
+            out_h = max(1, int(round(bh * percent / 100.0)))
+            crop_x = max(0, int(round(bx * percent / 100.0)))
+            crop_y = max(0, int(round(by * percent / 100.0)))
+            scaled_canvas_w = int(round(canvas_w * percent / 100.0))
+            scaled_canvas_h = int(round(canvas_h * percent / 100.0))
+            crop_x = max(0, min(max(0, scaled_canvas_w - out_w), crop_x))
+            crop_y = max(0, min(max(0, scaled_canvas_h - out_h), crop_y))
+
+            rendered = 0
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {}
+                for index, svg in enumerate(stripped):
+                    out_png = paths[index]
+                    futures[pool.submit(
+                        self.tool.render_playback_frame,
+                        svg, out_png, percent, out_w, out_h, crop_x, crop_y,
+                    )] = out_png
+                done = 0
+                for future in as_completed(futures):
+                    if self.stop_event.is_set():
+                        for pending in futures:
+                            pending.cancel()
+                        return
+                    done += 1
+                    ok, msg = future.result()
+                    if ok:
+                        rendered += 1
+                    else:
+                        self.app.post(("log", f"播放帧渲染失败：{msg}"))
+                    self.app.post(("playback_progress", self.anim, n + done, total_steps))
+
+            if rendered == 0:
+                self.app.post(("playback_error", self.anim, "没有成功渲染任何播放帧"))
+                return
+            if self.stop_event.is_set():
+                return
+            if not all(p.is_file() and p.stat().st_size > 0 for p in paths):
+                self.app.post(("playback_error", self.anim, "播放帧不完整，请重试"))
+                return
+
+            meta_path.write_text(
+                json.dumps({
+                    "source": str(self.anim.path),
+                    "count": n,
+                    "long_edge": self.long_edge,
+                    "canvas": [canvas_w, canvas_h],
+                    "crop": [bx, by, bw, bh],
+                    "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+                }, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            self.app.post(("playback_ready", self.anim, [str(p) for p in paths]))
+        except Exception as exc:
+            self.app.post(("playback_error", self.anim, str(exc)))
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        set_dpi_awareness()
+        self.title(f"{APP_TITLE} v{APP_VERSION}")
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        win_w = min(1420, max(1024, screen_w - 80))
+        win_h = min(900, max(650, screen_h - 100))
+        self.geometry(f"{win_w}x{win_h}")
+        self.minsize(
+            min(1120, max(960, screen_w - 140)),
+            min(720, max(620, screen_h - 140)),
+        )
+
+        self.cfg = Config()
+        self.tool = Toolchain(self.cfg)
+        self.events: queue.Queue = queue.Queue()
+
+        self.jobs: dict[str, SwfJob] = {}
+        self.job_order: list[SwfJob] = []
+        self.current_job: SwfJob | None = None
+        self.current_anim: SpriteAnimation | None = None
+        self.current_frame_index = 0
+        self.current_native = (0, 0)
+
+        self.filter_var = tk.StringVar()
+        self.show_unnamed_var = tk.BooleanVar(value=False)
+        self.reuse_cache_var = tk.BooleanVar(value=True)
+        self.out_dir_var = tk.StringVar(value=str(self.cfg.get("output_dir")))
+        self.source_mode_var = tk.BooleanVar(
+            value=str(self.cfg.get("output_mode", "source")) == "source"
+        )
+        self.source_subdir_var = tk.StringVar(
+            value=str(self.cfg.get("source_subdir", "导出") or "导出")
+        )
+        self.output_hint_var = tk.StringVar(value="输出位置：资源所在目录/导出")
+        self.size_var = tk.StringVar(value=str(self.cfg.get("target_size")))
+        self.custom_size_var = tk.StringVar(value=str(self.cfg.get("target_size")))
+        if str(self.cfg.get("target_size")) not in ("2048", "4096", "6000", "8192"):
+            self.size_var.set("自定义")
+        self.trim_var = tk.BooleanVar(value=bool(self.cfg.get("trim", True)))
+        self.export_filters_var = tk.BooleanVar(value=True)
+        self.frame_var = tk.IntVar(value=1)
+        self.frame_scale_var = tk.DoubleVar(value=1)
+        self.status_var = tk.StringVar(value="就绪")
+
+        self.preview_token = 0
+        self.preview_exact_seq = -1
+        self._preview_after = None
+        self.play_frames: list[tk.PhotoImage] = []
+        self.play_ready = False
+        self.play_anim_path: Path | None = None
+        self.playing = False
+        self.play_requested = False
+        self._play_after = None
+        self.play_interval = 41
+        self.playback_stop = threading.Event()
+        self.playback_worker: PlaybackWorker | None = None
+        self.loop_var = tk.BooleanVar(value=True)
+        self._syncing_frame = False
+        self.busy = False
+        self.stop_event = threading.Event()
+        self.worker: threading.Thread | None = None
+
+        self._build_style()
+        self._build_menu()
+        self._build_ui()
+        self._on_size_changed()
+        self.preview_manager = PreviewManager(self, self.tool, Path(self.cfg.get("cache_dir")))
+        self.exact_manager = PreviewManager(self, self.tool, Path(self.cfg.get("cache_dir")))
+
+        self.filter_var.trace_add("write", lambda *_: self.refresh_animations())
+        self.size_var.trace_add("write", lambda *_: self._on_size_changed())
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.after(100, self.poll_events)
+        self._probe_tools_async()
+        self.refresh_queue_summary()
+
+    # -- 基础 ---------------------------------------------------------
+
+    def post(self, event) -> None:
+        self.events.put(event)
+
+    def _build_style(self) -> None:
+        style = ttk.Style(self)
+        try:
+            style.theme_use("vista")
+        except Exception:
+            pass
+        default_font = ("Microsoft YaHei UI", 9)
+        self.option_add("*Font", default_font)
+        style.configure(".", font=default_font)
+        style.configure("Treeview", rowheight=24)
+        style.configure("Accent.TButton", font=("Microsoft YaHei UI", 9, "bold"))
+
+    def _probe_tools_async(self) -> None:
+        def work():
+            if self.tool.ffdec_ok:
+                self.post(("log", "FFDec: " + self.tool.probe_ffdec()))
+            else:
+                self.post(("log", "未找到 FFDec，请点「设置」指定 ffdec-cli.exe"))
+            if self.tool.magick_ok:
+                self.post(("log", "ImageMagick: " + self.tool.probe_magick()))
+            else:
+                self.post(("log", "未找到 ImageMagick，请点「设置」指定 magick.exe"))
+        threading.Thread(target=work, daemon=True).start()
+
+    # -- 布局 ---------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+        self._build_toolbar()
+
+        paned = ttk.Panedwindow(self, orient="horizontal")
+        paned.grid(row=1, column=0, sticky="nsew", padx=8, pady=4)
+
+        left = ttk.Frame(paned)
+        middle = ttk.Frame(paned)
+        right = ttk.Frame(paned)
+        paned.add(left, weight=2)
+        paned.add(middle, weight=2)
+        paned.add(right, weight=4)
+
+        self._build_queue_pane(left)
+        self._build_animation_pane(middle)
+        self._build_preview_pane(right)
+        self._build_log_pane()
+
+        self.after(500, lambda: self._set_sashes(paned))
+
+        self.bind("<Control-o>", lambda _e: self.add_swfs())
+        self.bind("<Control-f>", lambda _e: self.add_folder())
+        self.bind("<Left>", lambda _e: self._step_frame(-1))
+        self.bind("<Right>", lambda _e: self._step_frame(1))
+
+    def _set_sashes(self, paned) -> None:
+        try:
+            width = paned.winfo_width()
+            if width <= 100:
+                self.after(300, lambda: self._set_sashes(paned))
+                return
+            paned.sashpos(0, min(380, int(width * 0.27)))
+            paned.sashpos(1, min(720, int(width * 0.52)))
+        except Exception:
+            pass
+
+    def _source_subdir(self) -> str:
+        return safe_name(self.source_subdir_var.get().strip() or "导出", 40)
+
+    def _on_output_mode_change(self) -> None:
+        source = bool(self.source_mode_var.get())
+        try:
+            self.out_dir_entry.configure(state="disabled" if source else "normal")
+            self.btn_choose_out.configure(state="disabled" if source else "normal")
+        except Exception:
+            pass
+        self._update_output_hint()
+
+    def _update_output_hint(self) -> None:
+        if self.source_mode_var.get():
+            sub = self._source_subdir()
+            if self.current_job is not None:
+                self.output_hint_var.set(
+                    f"输出位置：{self.current_job.path.parent / sub}"
+                )
+            else:
+                self.output_hint_var.set(
+                    f"输出位置：资源所在目录/{sub}（选择 SWF 后确定）"
+                )
+        else:
+            path = Path(self.out_dir_var.get() or EXPORT_DIR)
+            if self.current_job is not None:
+                path = path / self._pet_folder_name()
+            self.output_hint_var.set(f"输出位置：{path}")
+
+    def _build_menu(self) -> None:
+        menubar = tk.Menu(self)
+        file_menu = tk.Menu(menubar, tearoff=0)
+        file_menu.add_command(label="添加 SWF…", command=self.add_swfs)
+        file_menu.add_command(label="添加文件夹…", command=self.add_folder)
+        file_menu.add_separator()
+        file_menu.add_command(label="选择输出目录…", command=self.choose_output_dir)
+        file_menu.add_command(label="打开输出目录", command=self.open_output_dir)
+        file_menu.add_separator()
+        file_menu.add_command(label="退出", command=self.on_close)
+        menubar.add_cascade(label="文件", menu=file_menu)
+
+        tool_menu = tk.Menu(menubar, tearoff=0)
+        tool_menu.add_command(label="设置…", command=self.open_settings)
+        tool_menu.add_command(label="打开缓存目录", command=self.open_cache_dir)
+        tool_menu.add_command(label="清空缓存", command=self.clear_cache)
+        menubar.add_cascade(label="工具", menu=tool_menu)
+
+        help_menu = tk.Menu(menubar, tearoff=0)
+        help_menu.add_command(label="使用说明", command=self.show_help)
+        help_menu.add_command(label="关于", command=self.show_about)
+        menubar.add_cascade(label="帮助", menu=help_menu)
+
+        self.configure(menu=menubar)
+
+    def _build_toolbar(self) -> None:
+        bar = ttk.Frame(self, padding=(8, 6))
+        bar.grid(row=0, column=0, sticky="ew")
+        for col in range(10):
+            bar.grid_columnconfigure(col, weight=0)
+        bar.grid_columnconfigure(6, weight=1)
+
+        self.btn_add_swf = ttk.Button(bar, text="添加 SWF", command=self.add_swfs)
+        self.btn_add_swf.grid(row=0, column=0, padx=(0, 4))
+        self.btn_add_folder = ttk.Button(bar, text="添加文件夹", command=self.add_folder)
+        self.btn_add_folder.grid(row=0, column=1, padx=(0, 10))
+
+        self.chk_source_output = ttk.Checkbutton(
+            bar, text="输出到资源目录", variable=self.source_mode_var,
+            command=self._on_output_mode_change,
+        )
+        self.chk_source_output.grid(row=0, column=2, padx=(0, 6))
+        ttk.Label(bar, text="子目录：").grid(row=0, column=3, padx=(0, 2))
+        ttk.Entry(bar, textvariable=self.source_subdir_var, width=9).grid(
+            row=0, column=4, padx=(0, 10)
+        )
+        ttk.Label(bar, text="自定义：").grid(row=0, column=5, padx=(0, 2))
+        self.out_dir_entry = ttk.Entry(bar, textvariable=self.out_dir_var)
+        self.out_dir_entry.grid(row=0, column=6, sticky="ew")
+        self.btn_choose_out = ttk.Button(bar, text="选择", command=self.choose_output_dir)
+        self.btn_choose_out.grid(row=0, column=7, padx=3)
+        ttk.Button(bar, text="打开", command=self.open_output_dir).grid(
+            row=0, column=8, padx=(0, 8)
+        )
+        ttk.Button(bar, text="设置", command=self.open_settings).grid(row=0, column=9)
+
+        ttk.Label(bar, textvariable=self.output_hint_var, foreground="#666").grid(
+            row=1, column=0, columnspan=10, sticky="w", pady=(2, 0)
+        )
+        self.source_subdir_var.trace_add("write", lambda *_: self._update_output_hint())
+        self.out_dir_var.trace_add("write", lambda *_: self._update_output_hint())
+        self._on_output_mode_change()
+
+    def _build_queue_pane(self, parent) -> None:
+        frame = ttk.LabelFrame(parent, text="1. SWF 队列", padding=6)
+        frame.pack(fill="both", expand=True)
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+
+        self.queue_tree = ttk.Treeview(
+            frame,
+            columns=("file", "anims", "frames", "status"),
+            show="headings",
+            selectmode="browse",
+            height=10,
+        )
+        for key, text, width, anchor in (
+            ("file", "文件", 140, "w"),
+            ("anims", "动画", 40, "center"),
+            ("frames", "帧数", 40, "center"),
+            ("status", "状态", 105, "w"),
+        ):
+            self.queue_tree.heading(key, text=text)
+            self.queue_tree.column(key, width=width, anchor=anchor, stretch=False)
+        self.queue_tree.grid(row=0, column=0, sticky="nsew")
+        ysb = ttk.Scrollbar(frame, orient="vertical", command=self.queue_tree.yview)
+        ysb.grid(row=0, column=1, sticky="ns")
+        self.queue_tree.configure(yscrollcommand=ysb.set)
+        self.queue_tree.bind("<Double-1>", self._on_queue_double_click)
+
+        summary = ttk.Frame(frame)
+        summary.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self.queue_summary_var = tk.StringVar(value="共 0 个 SWF")
+        ttk.Label(summary, textvariable=self.queue_summary_var).pack(side="left")
+        ttk.Checkbutton(summary, text="跳过已解包", variable=self.reuse_cache_var).pack(side="right")
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self.btn_batch = ttk.Button(buttons, text="批量解包", command=self.start_batch_extract)
+        self.btn_batch.pack(side="left")
+        self.btn_stop = ttk.Button(buttons, text="停止", command=self.on_stop, state="disabled")
+        self.btn_stop.pack(side="left", padx=4)
+        self.btn_clear = ttk.Button(buttons, text="清空队列", command=self.clear_queue)
+        self.btn_clear.pack(side="left")
+
+        self.queue_progress = ttk.Progressbar(frame, mode="determinate", maximum=1, value=0)
+        self.queue_progress.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+
+    def _build_animation_pane(self, parent) -> None:
+        frame = ttk.LabelFrame(parent, text="2. 动画列表", padding=6)
+        frame.pack(fill="both", expand=True)
+        frame.rowconfigure(1, weight=1)
+        frame.columnconfigure(0, weight=1)
+
+        top = ttk.Frame(frame)
+        top.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        ttk.Label(top, text="过滤：").pack(side="left")
+        ttk.Entry(top, textvariable=self.filter_var, width=18).pack(side="left", fill="x", expand=True)
+        ttk.Checkbutton(
+            top, text="显示未命名", variable=self.show_unnamed_var,
+            command=self.refresh_animations,
+        ).pack(side="right", padx=(6, 0))
+
+        self.anim_tree = ttk.Treeview(
+            frame,
+            columns=("label", "id", "frames"),
+            show="headings",
+            selectmode="browse",
+            height=10,
+        )
+        for key, text, width, anchor in (
+            ("label", "动画名（类名）", 180, "w"),
+            ("id", "Sprite ID", 70, "center"),
+            ("frames", "帧数", 50, "center"),
+        ):
+            self.anim_tree.heading(key, text=text)
+            self.anim_tree.column(key, width=width, anchor=anchor, stretch=(key == "label"))
+        self.anim_tree.grid(row=1, column=0, sticky="nsew")
+        ysb = ttk.Scrollbar(frame, orient="vertical", command=self.anim_tree.yview)
+        ysb.grid(row=1, column=1, sticky="ns")
+        self.anim_tree.configure(yscrollcommand=ysb.set)
+        self.anim_tree.bind("<<TreeviewSelect>>", self._on_anim_select)
+
+        self.anim_count_var = tk.StringVar(value="未加载 SWF")
+        ttk.Label(frame, textvariable=self.anim_count_var).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(4, 0)
+        )
+
+    def _build_preview_pane(self, parent) -> None:
+        frame = ttk.LabelFrame(parent, text="3. 选帧与导出", padding=6)
+        frame.pack(fill="both", expand=True)
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+
+        preview_box = tk.Frame(frame, bg="#242424", height=480)
+        preview_box.grid(row=0, column=0, sticky="nsew")
+        preview_box.grid_propagate(False)
+        self.preview_label = tk.Label(
+            preview_box, bg="#242424", fg="#9a9a9a",
+            text="选择一个 SWF，双击队列行加载动画",
+        )
+        self.preview_label.pack(fill="both", expand=True)
+
+        self.frame_info_var = tk.StringVar(value="—")
+        ttk.Label(frame, textvariable=self.frame_info_var).grid(
+            row=1, column=0, sticky="ew", pady=(6, 0)
+        )
+
+        nav = ttk.Frame(frame)
+        nav.grid(row=2, column=0, sticky="ew", pady=(4, 0))
+        nav.columnconfigure(1, weight=1)
+        ttk.Button(nav, text="◀", width=3, command=lambda: self._step_frame(-1)).grid(row=0, column=0)
+        self.frame_scale = ttk.Scale(
+            nav, from_=1, to=1, orient="horizontal",
+            variable=self.frame_scale_var, command=self._on_scale,
+        )
+        self.frame_scale.grid(row=0, column=1, sticky="ew", padx=6)
+        ttk.Button(nav, text="▶", width=3, command=lambda: self._step_frame(1)).grid(row=0, column=2)
+        self.frame_spin = ttk.Spinbox(
+            nav, from_=1, to=1, width=6, textvariable=self.frame_var,
+            command=self._on_spin,
+        )
+        self.frame_spin.grid(row=0, column=3, padx=(6, 0))
+        self.frame_spin.bind("<Return>", lambda _e: self._on_spin())
+        self.frame_spin.bind("<FocusOut>", lambda _e: self._on_spin())
+        self.btn_play = ttk.Button(
+            nav, text="▶ 播放", width=8, command=self.toggle_play, style="Accent.TButton",
+            state="disabled",
+        )
+        self.btn_play.grid(row=0, column=4, padx=(8, 0))
+        ttk.Checkbutton(nav, text="循环", variable=self.loop_var).grid(
+            row=0, column=5, padx=(4, 0)
+        )
+
+        opts = ttk.Frame(frame)
+        opts.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        ttk.Label(opts, text="输出最长边：").grid(row=0, column=0, sticky="w")
+        self.size_combo = ttk.Combobox(
+            opts, textvariable=self.size_var, width=9, state="readonly",
+            values=("2048", "4096", "6000", "8192", "自定义"),
+        )
+        self.size_combo.grid(row=0, column=1, padx=(0, 4))
+        ttk.Label(opts, text="px").grid(row=0, column=2, sticky="w")
+        self.custom_spin = ttk.Spinbox(
+            opts, from_=MIN_TARGET, to=MAX_TARGET, increment=128,
+            width=10, textvariable=self.custom_size_var,
+        )
+        self.custom_spin.grid(row=0, column=3, padx=(6, 0))
+        self.custom_spin.configure(state="disabled")
+        ttk.Checkbutton(opts, text="裁掉透明边", variable=self.trim_var).grid(
+            row=0, column=4, padx=(12, 0)
+        )
+        ttk.Button(
+            opts, text="精确预览（慢）", command=self.exact_preview,
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ttk.Checkbutton(
+            opts, text="导出保留滤镜（慢）", variable=self.export_filters_var,
+        ).grid(row=1, column=2, columnspan=3, sticky="w", pady=(4, 0))
+
+        self.estimate_var = tk.StringVar(value="预计尺寸：—")
+        ttk.Label(frame, textvariable=self.estimate_var).grid(
+            row=4, column=0, sticky="w", pady=(4, 0)
+        )
+
+        actions = ttk.Frame(frame)
+        actions.grid(row=5, column=0, sticky="ew", pady=(8, 0))
+        self.btn_export = ttk.Button(
+            actions, text="导出当前帧", style="Accent.TButton", command=self.export_current
+        )
+        self.btn_export.pack(side="left")
+        self.btn_export_all = ttk.Button(actions, text="导出该动画全部帧", command=self.export_all)
+        self.btn_export_all.pack(side="left", padx=4)
+        self.btn_fla = ttk.Button(actions, text="导出 FLA", command=self.export_fla)
+        self.btn_fla.pack(side="left", padx=4)
+        ttk.Button(actions, text="打开导出目录", command=self.open_output_dir).pack(side="right")
+
+        self.export_progress = ttk.Progressbar(frame, mode="determinate", maximum=1, value=0)
+        self.export_progress.grid(row=6, column=0, sticky="ew", pady=(6, 0))
+
+    def _build_log_pane(self) -> None:
+        frame = ttk.LabelFrame(self, text="运行日志", padding=4)
+        frame.grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 4))
+        frame.columnconfigure(0, weight=1)
+        self.log_text = ScrolledText(frame, height=7, wrap="word", state="disabled",
+                                     font=("Consolas", 9))
+        self.log_text.grid(row=0, column=0, sticky="ew")
+        ttk.Label(self, textvariable=self.status_var, anchor="w", padding=(8, 2)).grid(
+            row=3, column=0, sticky="ew"
+        )
+
+    # -- 队列 ---------------------------------------------------------
+
+    def add_swfs(self) -> None:
+        if self.busy:
+            return
+        paths = filedialog.askopenfilenames(
+            title="选择 SWF",
+            initialdir=self.cfg.get("last_dir"),
+            filetypes=(("Flash 动画", "*.swf"), ("所有文件", "*.*")),
+        )
+        if not paths:
+            return
+        self.cfg.set("last_dir", str(Path(paths[0]).parent))
+        for path in paths:
+            self.add_job(Path(path))
+        self.log(f"已加入 {len(paths)} 个 SWF")
+        self.refresh_queue_summary()
+
+    def add_folder(self) -> None:
+        if self.busy:
+            return
+        folder = filedialog.askdirectory(title="选择包含 SWF 的文件夹", initialdir=self.cfg.get("last_dir"))
+        if not folder:
+            return
+        self.cfg.set("last_dir", folder)
+        base = Path(folder)
+        try:
+            paths = sorted(
+                {p.resolve() for p in base.rglob("*") if p.is_file() and p.suffix.lower() == ".swf"},
+                key=lambda p: str(p).lower(),
+            )
+        except OSError as exc:
+            messagebox.showerror(APP_TITLE, f"扫描失败：{exc}")
+            return
+        if not paths:
+            messagebox.showinfo(APP_TITLE, "这个文件夹里没有找到 SWF。")
+            return
+        if len(paths) > 30 and not messagebox.askyesno(
+            APP_TITLE, f"找到 {len(paths)} 个 SWF，全部加入队列？"
+        ):
+            return
+        for path in paths:
+            self.add_job(path)
+        self.log(f"扫描到 {len(paths)} 个 SWF")
+        self.refresh_queue_summary()
+
+    def add_job(self, path: Path) -> None:
+        path = Path(path).resolve()
+        key = str(path)
+        if key in self.jobs:
+            return
+        job = make_job(path, Path(self.cfg.get("cache_dir")))
+        if job.is_cached():
+            job.scan()
+            job.status = f"已缓存 {len(job.animations)}"
+        self.jobs[key] = job
+        self.job_order.append(job)
+        try:
+            self.queue_tree.insert(
+                "", "end", iid=key,
+                values=(path.name, len(job.animations) or "", job.frame_count or "", job.status),
+            )
+        except Exception:
+            pass
+        self.refresh_queue_summary()
+
+    def refresh_queue_row(self, job: SwfJob) -> None:
+        key = str(job.path)
+        if key not in self.queue_tree.get_children():
+            return
+        status = job.status
+        if job.progress:
+            status = f"{status} {job.progress}"
+        try:
+            self.queue_tree.item(
+                key,
+                values=(job.path.name, len(job.animations) or "", job.frame_count or "", status),
+            )
+        except Exception:
+            pass
+
+    def refresh_queue_summary(self) -> None:
+        cached = sum(1 for job in self.job_order if job.is_cached())
+        self.queue_summary_var.set(f"共 {len(self.job_order)} 个 SWF，已解包 {cached} 个")
+
+    def clear_queue(self) -> None:
+        if self.busy:
+            return
+        self._reset_playback()
+        self.queue_tree.delete(*self.queue_tree.get_children())
+        self.jobs.clear()
+        self.job_order.clear()
+        self.current_job = None
+        self.current_anim = None
+        self.anim_tree.delete(*self.anim_tree.get_children())
+        self.anim_count_var.set("未加载 SWF")
+        self.frame_info_var.set("—")
+        self.estimate_var.set("预计尺寸：—")
+        self.preview_label.configure(image="", text="选择一个 SWF，双击队列行加载动画")
+        self.preview_photo = None
+        self._update_output_hint()
+        self.refresh_queue_summary()
+        self.log("已清空队列（缓存文件仍保留）")
+
+    def _on_queue_double_click(self, _event=None) -> None:
+        selection = self.queue_tree.selection()
+        if not selection:
+            return
+        job = self.jobs.get(selection[0])
+        if job is not None:
+            self.load_job(job)
+
+    # -- 解包 ---------------------------------------------------------
+
+    def start_batch_extract(self) -> None:
+        if self.busy:
+            return
+        jobs = [j for j in self.job_order if j.path.is_file()]
+        if not jobs:
+            messagebox.showinfo(APP_TITLE, "请先添加 SWF。")
+            return
+        self._start_extract(jobs, reuse=self.reuse_cache_var.get(), load_after=None)
+
+    def _start_extract(self, jobs: list[SwfJob], reuse: bool, load_after: SwfJob | None) -> None:
+        if not self.tool.ready:
+            if not self.tool.ffdec_ok:
+                messagebox.showerror(APP_TITLE, "未找到 FFDec，请先在「设置」里指定 ffdec-cli.exe。")
+            elif not self.tool.magick_ok:
+                messagebox.showerror(APP_TITLE, "未找到 ImageMagick，请先在「设置」里指定 magick.exe。")
+            self.open_settings()
+            return
+
+        self.stop_event = threading.Event()
+        self.set_busy(True)
+        self.queue_progress.configure(maximum=max(1, len(jobs)), value=0)
+        self.log(f"开始解包 {len(jobs)} 个 SWF…")
+        self.worker = ExtractWorker(
+            self, self.tool, jobs, self.stop_event,
+            reuse_cache=reuse, load_after=load_after,
+        )
+        self.worker.start()
+
+    def load_job(self, job: SwfJob) -> None:
+        if self.busy:
+            return
+        if not job.animations:
+            if job.is_cached():
+                job.scan()
+            else:
+                if messagebox.askyesno(APP_TITLE, "这个 SWF 还没解包，现在解包吗？\n（约 5–30 秒）"):
+                    self._start_extract([job], reuse=False, load_after=job)
+                return
+        self.current_job = job
+        self.current_anim = None
+        self.current_frame_index = 0
+        self._reset_playback()
+        self.refresh_animations()
+        self._update_output_hint()
+        self.log(f"已加载 {job.path.name}：{len(job.animations)} 动画 / {job.frame_count} 帧")
+
+    # -- 动画 ---------------------------------------------------------
+
+    def refresh_animations(self) -> None:
+        self.anim_tree.delete(*self.anim_tree.get_children())
+        self.anim_map: dict[str, SpriteAnimation] = {}
+        if self.current_job is None:
+            self.anim_count_var.set("未加载 SWF")
+            return
+
+        anims = list(self.current_job.animations)
+        query = self.filter_var.get().strip().lower()
+        if query:
+            anims = [a for a in anims if query in a.label.lower() or query in str(a.sprite_id)]
+        if not self.show_unnamed_var.get():
+            named = [a for a in anims if a.label]
+            if named:
+                anims = named
+        anims.sort(key=SpriteAnimation.sort_key)
+
+        for index, anim in enumerate(anims):
+            iid = str(index)
+            self.anim_tree.insert(
+                "", "end", iid=iid,
+                values=(anim.display_name, anim.sprite_id, len(anim.frames)),
+            )
+            self.anim_map[iid] = anim
+
+        total_frames = sum(len(a.frames) for a in anims)
+        self.anim_count_var.set(f"{len(anims)} 个动画 · 共 {total_frames} 帧")
+        if not anims:
+            self.frame_info_var.set("没有匹配的动画")
+            return
+
+        previous = self.current_anim
+        selected = None
+        if previous is not None:
+            for iid, anim in self.anim_map.items():
+                if anim.path == previous.path:
+                    selected = iid
+                    break
+        if selected is None:
+            best = min(anims, key=SpriteAnimation.default_score)
+            for iid, anim in self.anim_map.items():
+                if anim.path == best.path:
+                    selected = iid
+                    break
+        if selected is not None:
+            self.anim_tree.selection_set(selected)
+            self.anim_tree.focus(selected)
+            self.anim_tree.see(selected)
+            self._on_anim_select()
+
+    def _on_anim_select(self, _event=None) -> None:
+        selection = self.anim_tree.selection()
+        if not selection:
+            return
+        anim = self.anim_map.get(selection[0])
+        if anim is None or (self.current_anim is not None and anim.path == self.current_anim.path):
+            return
+        self.set_animation(anim)
+
+    def set_animation(self, anim: SpriteAnimation) -> None:
+        self.pause_playback(update_preview=False)
+        self._cancel_playback_build()
+        self.play_frames = []
+        self.play_ready = False
+        self.play_anim_path = None
+        self.play_requested = False
+        try:
+            self.btn_play.configure(state="disabled", text="▶ 播放")
+        except Exception:
+            pass
+        self.current_anim = anim
+        self.current_frame_index = 0
+        self.preview_token += 1
+        self.preview_exact_seq = -1
+        count = max(1, len(anim.frames))
+        self._syncing_frame = True
+        self.frame_scale.configure(from_=1, to=count, state="normal" if count > 1 else "disabled")
+        self.frame_scale_var.set(1)
+        self.frame_var.set(1)
+        self.frame_spin.configure(from_=1, to=count, state="normal" if count > 1 else "disabled")
+        self._syncing_frame = False
+        self.current_native = (0, 0)
+        self.preview_exact_seq = -1
+        self._update_frame_info()
+        self.estimate_var.set("预计尺寸：—")
+        self.preview_label.configure(
+            image="",
+            text=f"正在渲染 {anim.display_name} 第 1 帧…",
+        )
+        self.preview_photo = None
+        self.schedule_preview(10)
+        self._start_playback_build(anim)
+
+    def _step_frame(self, delta: int) -> None:
+        if self.current_anim is None or not self.current_anim.frames:
+            return
+        self._set_frame_index(self.current_frame_index + delta)
+
+    def _on_scale(self, value) -> None:
+        if self._syncing_frame or self.current_anim is None:
+            return
+        try:
+            index = int(round(float(value))) - 1
+        except Exception:
+            return
+        self._set_frame_index(index)
+
+    def _on_spin(self) -> None:
+        if self._syncing_frame or self.current_anim is None:
+            return
+        try:
+            index = int(self.frame_var.get()) - 1
+        except Exception:
+            return
+        self._set_frame_index(index)
+
+    def _set_frame_index(self, index: int, preview: bool = True) -> None:
+        if self.current_anim is None or not self.current_anim.frames:
+            return
+        if preview and self.playing:
+            self.pause_playback(update_preview=False)
+        index = max(0, min(len(self.current_anim.frames) - 1, int(index)))
+        self.current_frame_index = index
+        if preview:
+            self.preview_token += 1
+            self.preview_exact_seq = -1
+        self._syncing_frame = True
+        self.frame_scale_var.set(index + 1)
+        self.frame_var.set(index + 1)
+        self._syncing_frame = False
+        self._update_frame_info()
+        if preview:
+            if self.play_ready and self.play_anim_path == self.current_anim.path:
+                self._show_play_frame(index)
+            else:
+                self.schedule_preview(120)
+
+    def _update_frame_info(self) -> None:
+        if self.current_anim is None:
+            self.frame_info_var.set("—")
+            return
+        anim = self.current_anim
+        index = self.current_frame_index
+        stem = anim.frames[index].stem
+        if self.playing:
+            mode = "播放中"
+        elif self.preview_exact_seq == self.preview_token:
+            mode = "精确预览"
+        elif self.play_ready and self.play_anim_path == anim.path:
+            mode = "动画帧"
+        else:
+            mode = "快速预览"
+        self.frame_info_var.set(
+            f"{anim.display_name}  ·  #{anim.sprite_id}  ·  "
+            f"{index + 1}/{len(anim.frames)} 帧（#{stem}）  ·  {mode}"
+        )
+
+    # -- 预览 ---------------------------------------------------------
+
+    def schedule_preview(self, delay: int = 120) -> None:
+        if self._preview_after is not None:
+            try:
+                self.after_cancel(self._preview_after)
+            except Exception:
+                pass
+        self._preview_after = self.after(delay, self._request_preview)
+
+    def _request_preview(self) -> None:
+        self._preview_after = None
+        if self.current_anim is None or not self.current_anim.frames:
+            return
+        svg = self.current_anim.frames[self.current_frame_index]
+        token = f"{self.preview_token}:fast"
+        self.preview_manager.request(svg, token, 460, use_filters=False)
+        self.status_var.set("预览渲染中…")
+
+    def exact_preview(self) -> None:
+        """单独渲染一帧带滤镜的精确预览，不阻塞快速预览。"""
+        if self.current_anim is None or not self.current_anim.frames:
+            return
+        if self.playing:
+            self.pause_playback(update_preview=False)
+        svg = self.current_anim.frames[self.current_frame_index]
+        token = f"{self.preview_token}:exact"
+        self.exact_manager.request(svg, token, 460, use_filters=True)
+        self.status_var.set("精确预览渲染中（较慢）…")
+
+    def _on_preview_ready(self, token: str, path: str, native: tuple[int, int], error: str) -> None:
+        try:
+            seq_text, kind = token.split(":", 1)
+            seq = int(seq_text)
+        except Exception:
+            return
+        if seq != self.preview_token:
+            return
+        if kind == "fast" and self.preview_exact_seq == self.preview_token:
+            return
+        if (kind == "fast" and self.play_ready
+                and self.current_anim is not None
+                and self.play_anim_path == self.current_anim.path):
+            if native and max(native) > 0:
+                self.current_native = native
+                self._update_estimate()
+            return
+        if error or not path:
+            if kind == "exact":
+                self.log(f"精确预览失败：{error}")
+                self.status_var.set("精确预览失败（快速预览仍可用）")
+                return
+            self.preview_label.configure(image="", text=f"预览失败：{error}")
+            self.preview_photo = None
+            self.status_var.set("预览失败")
+            self.log(f"预览失败：{error}")
+            return
+        try:
+            image = tk.PhotoImage(file=path)
+        except Exception as exc:
+            self.preview_label.configure(image="", text=f"预览加载失败：{exc}")
+            self.status_var.set("预览失败")
+            return
+        self.preview_photo = image
+        self.preview_label.configure(image=image, text="")
+        self.current_native = native
+        if kind == "exact":
+            self.preview_exact_seq = seq
+            self._update_frame_info()
+            self.status_var.set("精确预览完成")
+        elif not self.status_var.get().startswith("精确预览渲染"):
+            self.status_var.set("就绪")
+        self._update_estimate()
+
+    def _update_estimate(self) -> None:
+        if not self.current_native or max(self.current_native) <= 0:
+            self.estimate_var.set("预计尺寸：—")
+            return
+        target = self._parse_target(silent=True)
+        if target is None:
+            self.estimate_var.set("预计尺寸：—")
+            return
+        native_w, native_h = self.current_native
+        scale = target / max(native_w, native_h)
+        self.estimate_var.set(
+            f"预计尺寸：{int(round(native_w * scale))} × {int(round(native_h * scale))} px"
+            f"（原生 {native_w}×{native_h}）"
+        )
+
+    # -- 播放 ---------------------------------------------------------
+
+    def _cancel_playback_build(self) -> None:
+        self.playback_stop.set()
+
+    def _start_playback_build(self, anim: SpriteAnimation) -> None:
+        self.playback_stop = threading.Event()
+        self.playback_worker = PlaybackWorker(
+            self, self.tool, anim, Path(self.cfg.get("cache_dir")), self.playback_stop
+        )
+        self.playback_worker.start()
+        self.status_var.set("准备动画帧…")
+
+    def _on_playback_progress(self, anim: SpriteAnimation, done: int, total: int) -> None:
+        if self.busy:
+            return
+        if self.current_anim is not None and anim.path == self.current_anim.path:
+            self.status_var.set(f"准备动画帧… {done}/{total}")
+
+    def _on_playback_ready(self, anim: SpriteAnimation, paths: list[str]) -> None:
+        if self.current_anim is None or anim.path != self.current_anim.path:
+            return
+        self.status_var.set("加载播放帧…")
+        try:
+            self.update_idletasks()
+        except Exception:
+            pass
+        try:
+            frames = [tk.PhotoImage(file=path) for path in paths]
+        except Exception as exc:
+            self.log(f"播放帧加载失败：{exc}")
+            self.status_var.set("动画帧加载失败")
+            return
+        self.play_frames = frames
+        self.play_ready = True
+        self.play_anim_path = anim.path
+        self.btn_play.configure(state="normal", text="▶ 播放")
+        fps = 24.0
+        if self.current_job is not None:
+            fps = self.current_job.frame_rate or 24.0
+        self.play_interval = max(16, int(1000 / max(1.0, round(fps))) - 3)
+        self.status_var.set(f"动画已就绪 · {fps:.0f} fps · {len(frames)} 帧")
+        if self.preview_exact_seq != self.preview_token:
+            self._show_play_frame(self.current_frame_index)
+            self._update_frame_info()
+        if self.play_requested:
+            self.start_playback()
+
+    def _on_playback_error(self, anim: SpriteAnimation, message: str) -> None:
+        if self.current_anim is None or anim.path != self.current_anim.path:
+            return
+        self.play_ready = False
+        self.play_frames = []
+        self.play_requested = False
+        self.btn_play.configure(state="disabled", text="▶ 播放")
+        self.status_var.set("动画帧准备失败")
+        self.log(f"动画帧准备失败：{message}")
+
+    def _show_play_frame(self, index: int) -> None:
+        if not self.play_frames or index < 0 or index >= len(self.play_frames):
+            return
+        image = self.play_frames[index]
+        self.preview_photo = image
+        self.preview_label.configure(image=image, text="")
+
+    def toggle_play(self) -> None:
+        if self.current_anim is None:
+            return
+        if self.playing:
+            self.pause_playback()
+            return
+        if not self.play_ready or self.play_anim_path != self.current_anim.path:
+            self.play_requested = True
+            self.status_var.set("动画帧准备中，就绪后自动播放")
+            return
+        self.start_playback()
+
+    def start_playback(self) -> None:
+        if not self.play_frames:
+            return
+        self.playing = True
+        self.play_requested = False
+        self.preview_exact_seq = -1
+        self.btn_play.configure(text="⏸ 暂停")
+        self._show_play_frame(self.current_frame_index)
+        self._update_frame_info()
+        fps = 24.0
+        if self.current_job is not None:
+            fps = self.current_job.frame_rate or 24.0
+        self.status_var.set(f"播放中 · {fps:.0f} fps")
+        self._play_after = self.after(self.play_interval, self._play_tick)
+
+    def _play_tick(self) -> None:
+        self._play_after = None
+        if not self.playing or not self.play_frames:
+            return
+        count = len(self.play_frames)
+        if not self.loop_var.get() and self.current_frame_index >= count - 1:
+            self.pause_playback()
+            return
+        next_index = (self.current_frame_index + 1) % count
+        self._set_frame_index(next_index, preview=False)
+        self._show_play_frame(next_index)
+        self._play_after = self.after(self.play_interval, self._play_tick)
+
+    def pause_playback(self, update_preview: bool = True) -> None:
+        was_playing = self.playing
+        if self._play_after is not None:
+            try:
+                self.after_cancel(self._play_after)
+            except Exception:
+                pass
+            self._play_after = None
+        self.playing = False
+        try:
+            self.btn_play.configure(text="▶ 播放")
+        except Exception:
+            pass
+        if was_playing:
+            self.status_var.set("已暂停")
+        if update_preview and self.current_anim is not None:
+            self.preview_exact_seq = -1
+            if self.play_ready and self.play_anim_path == self.current_anim.path:
+                self._show_play_frame(self.current_frame_index)
+                self._update_frame_info()
+            else:
+                self.schedule_preview(20)
+
+    def _reset_playback(self) -> None:
+        self.pause_playback(update_preview=False)
+        self._cancel_playback_build()
+        self.play_frames = []
+        self.play_ready = False
+        self.play_anim_path = None
+        self.play_requested = False
+        try:
+            self.btn_play.configure(state="disabled", text="▶ 播放")
+        except Exception:
+            pass
+
+    def _on_size_changed(self) -> None:
+        custom = self.size_var.get() == "自定义"
+        try:
+            if custom:
+                self.custom_spin.grid()
+                self.custom_spin.configure(state="normal")
+            else:
+                self.custom_spin.grid_remove()
+        except Exception:
+            pass
+        self._update_estimate()
+
+    def _parse_target(self, silent: bool = False) -> int | None:
+        raw = self.custom_size_var.get() if self.size_var.get() == "自定义" else self.size_var.get()
+        try:
+            value = int(str(raw).strip())
+        except Exception:
+            if not silent:
+                messagebox.showerror(APP_TITLE, "输出尺寸需要是整数。")
+            return None
+        if value < MIN_TARGET or value > MAX_TARGET:
+            if not silent:
+                messagebox.showerror(APP_TITLE, f"输出尺寸需在 {MIN_TARGET}–{MAX_TARGET} 之间。")
+            return None
+        return value
+
+    # -- 导出 ---------------------------------------------------------
+
+    def _pet_folder_name(self) -> str:
+        if self.current_job is None:
+            return "未命名"
+        parent = self.current_job.path.parent.name
+        if parent in ("洛克王国", "封面工具", "task", "地图", "封面") or not parent:
+            return safe_name(self.current_job.path.stem, 50)
+        return safe_name(parent, 50)
+
+    def _export_out_dir(self, job: SwfJob | None = None) -> Path:
+        job = job or self.current_job
+        if self.source_mode_var.get() and job is not None:
+            return job.path.parent / self._source_subdir()
+        return Path(self.out_dir_var.get()) / self._pet_folder_name()
+
+    def export_current(self) -> None:
+        if self.busy:
+            return
+        if self.playing:
+            self.pause_playback(update_preview=False)
+        if self.current_anim is None or not self.current_anim.frames:
+            messagebox.showinfo(APP_TITLE, "请先加载一个动画。")
+            return
+        target = self._parse_target()
+        if target is None:
+            return
+        anim = self.current_anim
+        index = self.current_frame_index
+        frame = anim.frames[index]
+        frame_no = frame.stem if frame.stem.isdigit() else str(index + 1)
+        out_dir = self._export_out_dir()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self.log(f"输出目录：{out_dir}")
+        out_name = f"{anim.file_label}_{anim.sprite_id}_f{int(frame_no):03d}_{target}px.png"
+        out_path = out_dir / out_name
+        if out_path.exists() and not messagebox.askyesno(
+            APP_TITLE, f"{out_name} 已存在，覆盖吗？"
+        ):
+            return
+        self._start_export([(frame, out_path)], target)
+
+    def export_all(self) -> None:
+        if self.busy:
+            return
+        if self.playing:
+            self.pause_playback(update_preview=False)
+        if self.current_anim is None or not self.current_anim.frames:
+            messagebox.showinfo(APP_TITLE, "请先加载一个动画。")
+            return
+        target = self._parse_target()
+        if target is None:
+            return
+        anim = self.current_anim
+        count = len(anim.frames)
+        keep_filters = bool(self.export_filters_var.get())
+        seconds_per_frame = (45 if target >= 4096 else 20) if keep_filters else 1
+        estimate = max(2, int(count * seconds_per_frame / 4))
+        mode = "保留滤镜（完整发光）" if keep_filters else "去滤镜（快速）"
+        if not messagebox.askyesno(
+            APP_TITLE,
+            f"将导出「{anim.display_name}」全部 {count} 帧，最长边 {target}px。\n"
+            f"模式：{mode}\n预计约 {estimate} 秒，可能产生较大文件。继续吗？",
+        ):
+            return
+        out_dir = self._export_out_dir()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self.log(f"输出目录：{out_dir}")
+        tasks: list[tuple[Path, Path]] = []
+        for index, frame in enumerate(anim.frames):
+            frame_no = frame.stem if frame.stem.isdigit() else str(index + 1)
+            name = f"{anim.file_label}_{anim.sprite_id}_f{int(frame_no):03d}_{target}px.png"
+            tasks.append((frame, out_dir / name))
+        if any(p.exists() for _, p in tasks):
+            if not messagebox.askyesno(APP_TITLE, "有同名文件已存在，继续会覆盖。继续吗？"):
+                return
+        self._start_export(tasks, target)
+
+    def _start_export(self, tasks: list[tuple[Path, Path]], target: int) -> None:
+        if not self.tool.magick_ok:
+            messagebox.showerror(APP_TITLE, "未找到 ImageMagick，请先在「设置」里指定 magick.exe。")
+            self.open_settings()
+            return
+        self.stop_event = threading.Event()
+        self.set_busy(True)
+        self.export_progress.configure(maximum=max(1, len(tasks)), value=0)
+        mode = "保留滤镜" if self.export_filters_var.get() else "去滤镜快速导出"
+        self.log(f"开始导出 {len(tasks)} 帧，最长边 {target}px，{mode}…")
+        self.worker = ExportWorker(
+            self, self.tool, tasks, target, bool(self.trim_var.get()), self.stop_event,
+            use_filters=bool(self.export_filters_var.get()),
+            strip_dir=Path(self.cfg.get("cache_dir")) / "preview" / "stripped",
+        )
+        self.worker.start()
+
+    def export_fla(self) -> None:
+        if self.busy:
+            return
+        if self.current_job is None:
+            messagebox.showinfo(APP_TITLE, "请先加载一个 SWF。")
+            return
+        if not self.tool.ffdec_ok:
+            messagebox.showerror(APP_TITLE, "未找到 FFDec，请先在「设置」里指定 ffdec-cli.exe。")
+            self.open_settings()
+            return
+        if not messagebox.askyesno(
+            APP_TITLE,
+            "导出 FLA 会用 FFDec 重建工程，单只约 1–10 分钟，文件较大。\n继续吗？",
+        ):
+            return
+        if self.source_mode_var.get():
+            out_dir = self.current_job.path.parent / self._source_subdir() / "FLA"
+        else:
+            out_dir = Path(self.out_dir_var.get()) / "FLA" / self._pet_folder_name()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self.stop_event = threading.Event()
+        self.set_busy(True)
+        self.log(f"开始导出 FLA：{self.current_job.path.name} → {out_dir}")
+        self.worker = FlaWorker(self, self.tool, self.current_job.path, out_dir, self.stop_event)
+        self.worker.start()
+
+    # -- 忙碌状态 -----------------------------------------------------
+
+    def set_busy(self, busy: bool) -> None:
+        self.busy = busy
+        if busy and self.playing:
+            self.pause_playback(update_preview=False)
+        state = "disabled" if busy else "normal"
+        for widget in (self.btn_add_swf, self.btn_add_folder, self.btn_batch,
+                       self.btn_clear, self.btn_export, self.btn_export_all, self.btn_fla):
+            try:
+                widget.configure(state=state)
+            except Exception:
+                pass
+        try:
+            if busy:
+                self.btn_play.configure(state="disabled")
+            else:
+                self.btn_play.configure(state="normal" if self.play_ready else "disabled")
+        except Exception:
+            pass
+        self.btn_stop.configure(state="normal" if busy else "disabled")
+        if not busy:
+            self.refresh_queue_summary()
+
+    def on_stop(self) -> None:
+        if not self.busy:
+            return
+        self.stop_event.set()
+        self.tool.terminate_current()
+        self.log("已请求停止…")
+
+    # -- 设置 / 目录 --------------------------------------------------
+
+    def choose_output_dir(self) -> None:
+        if self.source_mode_var.get():
+            self.source_mode_var.set(False)
+            self._on_output_mode_change()
+        folder = filedialog.askdirectory(title="选择自定义导出目录", initialdir=self.out_dir_var.get())
+        if folder:
+            self.out_dir_var.set(folder)
+            self.cfg.set("output_dir", folder)
+            self.cfg.save()
+            self._update_output_hint()
+
+    def open_output_dir(self) -> None:
+        if self.source_mode_var.get():
+            if self.current_job is None:
+                messagebox.showinfo(APP_TITLE, "请先加载一个 SWF，或取消「输出到资源目录」使用自定义目录。")
+                return
+            path = self.current_job.path.parent / self._source_subdir()
+        else:
+            path = Path(self.out_dir_var.get() or EXPORT_DIR)
+            if self.current_job is not None:
+                path = path / self._pet_folder_name()
+        path.mkdir(parents=True, exist_ok=True)
+        self._open_path(path)
+
+    def open_cache_dir(self) -> None:
+        path = Path(self.cfg.get("cache_dir"))
+        path.mkdir(parents=True, exist_ok=True)
+        self._open_path(path)
+
+    def clear_cache(self) -> None:
+        if self.busy:
+            messagebox.showinfo(APP_TITLE, "请先停止当前任务。")
+            return
+        path = Path(self.cfg.get("cache_dir"))
+        if not path.exists():
+            messagebox.showinfo(APP_TITLE, "缓存目录不存在，无需清空。")
+            return
+        size = 0
+        try:
+            for root, _dirs, files in os.walk(path):
+                for name in files:
+                    try:
+                        size += (Path(root) / name).stat().st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        if not messagebox.askyesno(
+            APP_TITLE, f"确定清空缓存吗？\n{path}\n约 {human_size(size)}，下次使用需要重新解包。"
+        ):
+            return
+        self._reset_playback()
+        shutil.rmtree(path, ignore_errors=True)
+        path.mkdir(parents=True, exist_ok=True)
+        try:
+            self.preview_manager.dir.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        for job in self.job_order:
+            job.animations = []
+            job.status = "待解包"
+            job.progress = ""
+            self.refresh_queue_row(job)
+        self.current_job = None
+        self.current_anim = None
+        self.anim_tree.delete(*self.anim_tree.get_children())
+        self.anim_count_var.set("未加载 SWF")
+        self.frame_info_var.set("—")
+        self.estimate_var.set("预计尺寸：—")
+        self.preview_label.configure(image="", text="缓存已清空，请重新解包")
+        self.preview_photo = None
+        self._update_output_hint()
+        self.refresh_queue_summary()
+        self.log(f"缓存已清空：{human_size(size)}")
+
+    def _open_path(self, path: Path) -> None:
+        try:
+            if os.name == "nt":
+                os.startfile(str(path))
+            else:
+                subprocess.Popen(["xdg-open", str(path)])
+        except Exception as exc:
+            messagebox.showerror(APP_TITLE, f"无法打开目录：{exc}")
+
+    def open_settings(self) -> None:
+        if self.busy:
+            return
+        SettingsDialog(self)
+
+    def show_help(self) -> None:
+        messagebox.showinfo(
+            APP_TITLE,
+            "1. 点「添加 SWF」或「添加文件夹」，把 SWF 加入队列。\n"
+            "2. 点「批量解包」，等状态变成完成（约 5–30 秒/只）。\n"
+            "3. 双击队列里的 SWF，在中间选择动画。\n"
+            "4. 拖动帧滑块选一帧，或点「▶ 播放」连续预览；\n"
+            "   需要确认发光/阴影时点「精确预览（慢）」。\n"
+            "5. 需要工程文件时点「导出 FLA」，用 Animate 打开。\n\n"
+            "输出目录默认为「封面工具/导出」，按宠物名自动分文件夹。",
+        )
+
+    def show_about(self) -> None:
+        messagebox.showinfo(
+            APP_TITLE,
+            f"{APP_TITLE} v{APP_VERSION}\n\n"
+            "SWF → FFDec 逐帧 SVG → ImageMagick 高清透明 PNG\n"
+            "用于洛克王国视频封面素材的快速提取。\n\n"
+            "依赖：JPEXS FFDec、ImageMagick、Python 3 / Tkinter",
+        )
+
+    # -- 日志 / 状态 --------------------------------------------------
+
+    def log(self, message: str) -> None:
+        if not message:
+            return
+        stamp = time.strftime("%H:%M:%S")
+        try:
+            self.log_text.configure(state="normal")
+            self.log_text.insert("end", f"[{stamp}] {message}\n")
+            if int(self.log_text.index("end-1c").split(".")[0]) > 5000:
+                self.log_text.delete("1.0", "500.0")
+            self.log_text.see("end")
+            self.log_text.configure(state="disabled")
+        except Exception:
+            pass
+
+    # -- 事件循环 -----------------------------------------------------
+
+    def poll_events(self) -> None:
+        try:
+            for _ in range(200):
+                event = self.events.get_nowait()
+                self._handle_event(event)
+        except queue.Empty:
+            pass
+        self.after(80, self.poll_events)
+
+    def _handle_event(self, event) -> None:
+        kind = event[0]
+        if kind == "log":
+            self.log(event[1])
+        elif kind == "job_state":
+            _, job, status, progress = event
+            job.status = status
+            job.progress = progress
+            self.refresh_queue_row(job)
+        elif kind == "job_done":
+            _, job, ok, msg = event
+            self.refresh_queue_row(job)
+            self.log(f"{job.path.name}: {msg}")
+        elif kind == "batch_progress":
+            _, index, total, name = event
+            self.queue_progress.configure(maximum=max(1, total), value=index)
+            self.status_var.set(f"解包 {index + 1}/{total}：{name}")
+        elif kind == "batch_done":
+            _, load_after, canceled, done, total = event
+            self.set_busy(False)
+            self.queue_progress.configure(value=total)
+            self.status_var.set("已停止" if canceled else "解包完成")
+            self.log(f"批量解包结束：成功 {done}/{total}" + ("（已停止）" if canceled else ""))
+            self.refresh_queue_summary()
+            if load_after is not None and load_after.animations:
+                self.load_job(load_after)
+        elif kind == "preview":
+            _, token, path, native, error = event
+            self._on_preview_ready(token, path, native, error)
+        elif kind == "playback_progress":
+            _, anim, done, total = event
+            self._on_playback_progress(anim, done, total)
+        elif kind == "playback_ready":
+            _, anim, paths = event
+            self._on_playback_ready(anim, paths)
+        elif kind == "playback_error":
+            _, anim, message = event
+            self._on_playback_error(anim, message)
+        elif kind == "export_progress":
+            _, index, total, name = event
+            self.export_progress.configure(maximum=max(1, total), value=index)
+            self.status_var.set(f"导出 {index + 1}/{total}：{name}")
+        elif kind == "export_done":
+            _, success, total, canceled = event
+            self.set_busy(False)
+            self.export_progress.configure(value=total)
+            self.status_var.set("已停止" if canceled else "导出完成")
+            self.log(f"导出结束：成功 {success}/{total}" + ("（已停止）" if canceled else ""))
+            self.refresh_queue_summary()
+        elif kind == "fla_done":
+            _, ok, out_dir, msg = event
+            self.set_busy(False)
+            if ok:
+                self.status_var.set("FLA 导出完成")
+                self.log(f"FLA 已导出：{msg}")
+                if messagebox.askyesno(APP_TITLE, "FLA 导出完成，打开输出目录吗？"):
+                    self._open_path(out_dir)
+            else:
+                self.status_var.set("FLA 导出失败")
+                self.log(f"FLA 导出失败：{msg}")
+
+    # -- 关闭 ---------------------------------------------------------
+
+    def on_close(self) -> None:
+        if self.busy and not messagebox.askyesno(APP_TITLE, "还有任务在运行，确定退出吗？"):
+            return
+        self.stop_event.set()
+        self.tool.terminate_current()
+        self._reset_playback()
+        self.cfg.set("output_dir", self.out_dir_var.get())
+        self.cfg.set("output_mode", "source" if self.source_mode_var.get() else "custom")
+        self.cfg.set("source_subdir", self.source_subdir_var.get().strip() or "导出")
+        self.cfg.set("target_size", self._parse_target(silent=True) or self.cfg.get("target_size"))
+        self.cfg.set("trim", bool(self.trim_var.get()))
+        self.cfg.save()
+        self.destroy()
+
+
+# ---------------------------------------------------------------------------
+# 设置窗口
+# ---------------------------------------------------------------------------
+
+class SettingsDialog(tk.Toplevel):
+    def __init__(self, app: App):
+        super().__init__(app)
+        self.app = app
+        self.title("设置")
+        self.resizable(False, False)
+        self.transient(app)
+        self.grab_set()
+
+        self.ffdec_var = tk.StringVar(value=app.cfg.get("ffdec", "") or "")
+        self.magick_var = tk.StringVar(value=app.cfg.get("magick", "") or "")
+        self.output_var = tk.StringVar(value=app.out_dir_var.get())
+        self.source_mode_var = tk.BooleanVar(value=bool(app.source_mode_var.get()))
+        self.source_subdir_var = tk.StringVar(value=app.source_subdir_var.get())
+        self.target_var = tk.StringVar(value=str(app.cfg.get("target_size", 4096)))
+        self.trim_var = tk.BooleanVar(value=bool(app.cfg.get("trim", True)))
+
+        body = ttk.Frame(self, padding=12)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+
+        ttk.Label(body, text="FFDec CLI：").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(body, textvariable=self.ffdec_var, width=62).grid(row=0, column=1, sticky="ew")
+        ttk.Button(body, text="浏览", command=self._browse_ffdec).grid(row=0, column=2, padx=4)
+
+        ttk.Label(body, text="ImageMagick：").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(body, textvariable=self.magick_var, width=62).grid(row=1, column=1, sticky="ew")
+        ttk.Button(body, text="浏览", command=self._browse_magick).grid(row=1, column=2, padx=4)
+
+        ttk.Checkbutton(
+            body, text="默认输出到资源所在文件夹", variable=self.source_mode_var,
+        ).grid(row=2, column=1, sticky="w", pady=(6, 2))
+
+        ttk.Label(body, text="子目录名：").grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Entry(body, textvariable=self.source_subdir_var, width=16).grid(
+            row=3, column=1, sticky="w"
+        )
+
+        ttk.Label(body, text="自定义输出目录：").grid(row=4, column=0, sticky="w", pady=4)
+        ttk.Entry(body, textvariable=self.output_var, width=62).grid(row=4, column=1, sticky="ew")
+        ttk.Button(body, text="浏览", command=self._browse_output).grid(row=4, column=2, padx=4)
+
+        ttk.Label(body, text="默认最长边：").grid(row=5, column=0, sticky="w", pady=4)
+        ttk.Spinbox(body, from_=MIN_TARGET, to=MAX_TARGET, increment=128,
+                    textvariable=self.target_var, width=12).grid(row=5, column=1, sticky="w")
+        ttk.Checkbutton(body, text="默认裁掉透明边", variable=self.trim_var).grid(
+            row=6, column=1, sticky="w", pady=4
+        )
+
+        buttons = ttk.Frame(body)
+        buttons.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+        ttk.Button(buttons, text="自动检测", command=self._auto_detect).pack(side="left")
+        ttk.Button(buttons, text="测试", command=self._test).pack(side="left", padx=4)
+        ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="保存", command=self._save).pack(side="right", padx=4)
+
+        self.result_var = tk.StringVar(value="")
+        ttk.Label(body, textvariable=self.result_var, foreground="#666").grid(
+            row=8, column=0, columnspan=3, sticky="w", pady=(8, 0)
+        )
+
+    def _browse_ffdec(self) -> None:
+        path = filedialog.askopenfilename(
+            title="选择 ffdec-cli.exe",
+            filetypes=(("FFDec CLI", "ffdec-cli.exe"), ("可执行文件", "*.exe"), ("所有文件", "*.*")),
+        )
+        if path:
+            self.ffdec_var.set(path)
+
+    def _browse_magick(self) -> None:
+        path = filedialog.askopenfilename(
+            title="选择 magick.exe",
+            filetypes=(("ImageMagick", "magick.exe"), ("可执行文件", "*.exe"), ("所有文件", "*.*")),
+        )
+        if path:
+            self.magick_var.set(path)
+
+    def _browse_output(self) -> None:
+        path = filedialog.askdirectory(title="选择默认输出目录")
+        if path:
+            self.output_var.set(path)
+
+    def _auto_detect(self) -> None:
+        ffdec = detect_ffdec()
+        magick = detect_magick()
+        if ffdec:
+            self.ffdec_var.set(ffdec)
+        if magick:
+            self.magick_var.set(magick)
+        self.result_var.set(f"检测到 FFDec：{ffdec or '未找到'}\nImageMagick：{magick or '未找到'}")
+
+    def _test(self) -> None:
+        ffdec = self.ffdec_var.get().strip()
+        magick = self.magick_var.get().strip()
+        messages = []
+        if ffdec and Path(ffdec).is_file():
+            code, out, err = Toolchain(self.app.cfg).run_capture([ffdec, "-help"], timeout=30)
+            line = next((strip_ansi(x) for x in out.splitlines() if "JPEXS" in x), "")
+            messages.append(line or f"FFDec 返回码 {code}")
+        else:
+            messages.append("FFDec 路径无效")
+        if magick and Path(magick).is_file():
+            code, out, err = Toolchain(self.app.cfg).run_capture([magick, "-version"], timeout=20)
+            messages.append((out.splitlines() or err.splitlines() or ["ImageMagick 无输出"])[0])
+        else:
+            messages.append("ImageMagick 路径无效")
+        self.result_var.set("\n".join(messages))
+
+    def _save(self) -> None:
+        ffdec = self.ffdec_var.get().strip()
+        magick = self.magick_var.get().strip()
+        output = self.output_var.get().strip()
+        source_subdir = self.source_subdir_var.get().strip() or "导出"
+        try:
+            target = int(self.target_var.get())
+            if target < MIN_TARGET or target > MAX_TARGET:
+                raise ValueError
+        except Exception:
+            messagebox.showerror("设置", f"最长边需在 {MIN_TARGET}–{MAX_TARGET} 之间。", parent=self)
+            return
+        if ffdec and not Path(ffdec).is_file():
+            messagebox.showerror("设置", "FFDec 路径无效。", parent=self)
+            return
+        if magick and not Path(magick).is_file():
+            messagebox.showerror("设置", "ImageMagick 路径无效。", parent=self)
+            return
+        if not output:
+            messagebox.showerror("设置", "输出目录不能为空。", parent=self)
+            return
+
+        self.app.cfg.set("ffdec", ffdec)
+        self.app.cfg.set("magick", magick)
+        self.app.cfg.set("output_dir", output)
+        self.app.cfg.set("output_mode", "source" if self.source_mode_var.get() else "custom")
+        self.app.cfg.set("source_subdir", source_subdir)
+        self.app.cfg.set("target_size", target)
+        self.app.cfg.set("trim", bool(self.trim_var.get()))
+        self.app.cfg.save()
+
+        self.app.tool = Toolchain(self.app.cfg)
+        self.app.preview_manager.tool = self.app.tool
+        self.app.exact_manager.tool = self.app.tool
+        self.app.out_dir_var.set(output)
+        self.app.source_mode_var.set(bool(self.source_mode_var.get()))
+        self.app.source_subdir_var.set(source_subdir)
+        self.app._on_output_mode_change()
+        if str(target) in ("2048", "4096", "6000", "8192"):
+            self.app.size_var.set(str(target))
+        else:
+            self.app.size_var.set("自定义")
+            self.app.custom_size_var.set(str(target))
+        self.app.trim_var.set(bool(self.trim_var.get()))
+        Path(output).mkdir(parents=True, exist_ok=True)
+        self.app.log("设置已保存")
+        self.app._probe_tools_async()
+        self.destroy()
+
+
+# ---------------------------------------------------------------------------
+# 自测 / 冒烟
+# ---------------------------------------------------------------------------
+
+def run_selftest() -> int:
+    path_arg = None
+    if "--selftest" in sys.argv:
+        index = sys.argv.index("--selftest")
+        if index + 1 < len(sys.argv):
+            path_arg = sys.argv[index + 1]
+    swf = Path(path_arg) if path_arg else Path(r"D:/Picture/洛克王国/3313协律迪莫/3313-.swf")
+    if not swf.is_file():
+        print("找不到测试 SWF：", swf)
+        return 2
+
+    cfg = Config()
+    tool = Toolchain(cfg)
+    print("FFDec:", tool.ffdec or "未找到")
+    print("ImageMagick:", tool.magick or "未找到")
+    if not tool.ready:
+        print("工具未配置完整")
+        return 2
+
+    work = Path(tempfile.mkdtemp(prefix="roco_selftest_"))
+    svg_dir = work / "svg"
+    print("解包到：", svg_dir)
+    started = time.time()
+    ok, msg = tool.export_svg(swf, svg_dir)
+    if not ok:
+        print("解包失败：", msg)
+        return 1
+    animations = SpriteAnimation.scan(svg_dir)
+    frames = sum(len(a.frames) for a in animations)
+    print(f"解包完成：{len(animations)} 动画 / {frames} 帧 / {time.time() - started:.1f}s")
+    if not animations:
+        return 1
+
+    anim = next((a for a in animations if "attack" in a.label.lower()), None) or animations[0]
+    frame = anim.frames[min(28, len(anim.frames) - 1)]
+    native = tool.native_size(frame)
+    preview = work / "preview.png"
+    ok, msg = tool.render_preview(frame, preview)
+    print("预览：", "OK" if ok else msg, "原生", native)
+    if not ok:
+        return 1
+
+    out = work / "export_4096.png"
+    started = time.time()
+    ok, dims, msg = tool.render_export(frame, out, 4096, True)
+    print(f"导出：{'OK' if ok else msg}  {dims[0]}×{dims[1]}  {time.time() - started:.1f}s  {out}")
+    if not ok:
+        return 1
+
+    png = out.read_bytes()
+    color_type = png[25] if len(png) > 25 else -1
+    print("PNG color type:", color_type, "(6 = RGBA)")
+    print("测试目录：", work)
+    return 0
+
+
+def run_smoke() -> int:
+    app = App()
+    app.after(2500, app.destroy)
+    app.mainloop()
+    print("smoke ok")
+    return 0
+
+
+def main() -> int:
+    if "--selftest" in sys.argv:
+        return run_selftest()
+    if "--smoke" in sys.argv:
+        return run_smoke()
+    app = App()
+    app.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

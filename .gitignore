@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Runtime data
+config.json
+cache/
+导出/
+
+# Game assets / exports
+*.swf
+*.fla
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
