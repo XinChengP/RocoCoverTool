@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import ctypes
+import copy
 import hashlib
 import json
 import os
@@ -38,6 +39,8 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import xml.etree.ElementTree as ET
+import zipfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -126,6 +129,115 @@ def read_swf_frame_rate(swf: Path) -> float:
     except Exception:
         pass
     return 24.0
+
+
+XFL_NS = "http://ns.adobe.com/xfl/2008/"
+XFL = "{" + XFL_NS + "}"
+ET.register_namespace("", XFL_NS)
+
+
+def promote_fla_selected(whole_fla: Path, sprite_id: int, class_label: str,
+                         out_fla: Path) -> tuple[bool, str]:
+    """把 FLA 里选中的 Sprite 时间轴提升为主时间轴。
+
+    FFDec 的 `-export fla` 总是导出整个 SWF：主场景通常是待机，
+    选中的动画只是库里的 `Symbol <id>`。这里把该符号的 timeline
+    复制到 DOMDocument 的主 timeline，打开 FLA 就是选中的动画。
+    """
+    whole_fla = Path(whole_fla)
+    out_fla = Path(out_fla)
+    try:
+        with zipfile.ZipFile(whole_fla) as zin:
+            names = zin.namelist()
+            if "DOMDocument.xml" not in names:
+                return False, "FLA 缺少 DOMDocument.xml"
+            dom = ET.fromstring(zin.read("DOMDocument.xml"))
+
+            candidates = [f"LIBRARY/Symbol {sprite_id}.xml"]
+            candidates += [n for n in names if n.startswith("LIBRARY/") and n.endswith(".xml")
+                           and n not in candidates]
+            symbol_name = None
+            symbol_root = None
+            for name in candidates:
+                try:
+                    root = ET.fromstring(zin.read(name))
+                except Exception:
+                    continue
+                if root.attrib.get("name") == f"Symbol {sprite_id}" or \
+                        (name == f"LIBRARY/Symbol {sprite_id}.xml"):
+                    symbol_name, symbol_root = name, root
+                    break
+                if class_label and root.attrib.get("linkageClassName") == class_label:
+                    symbol_name, symbol_root = name, root
+                    break
+            if symbol_root is None:
+                return False, f"库里找不到 Sprite {sprite_id} 对应的 Symbol"
+
+            timeline = symbol_root.find(f"{XFL}timeline/{XFL}DOMTimeline")
+            if timeline is None:
+                return False, f"{symbol_name} 没有 timeline"
+
+            new_timeline = copy.deepcopy(timeline)
+            new_timeline.set("name", "场景 1")
+
+            stage_w = float(dom.attrib.get("width", "960") or 960)
+            stage_h = float(dom.attrib.get("height", "560") or 560)
+
+            # 判断该 Symbol 的内部坐标是否以舞台中心为原点：
+            # 有些 Sprite 内容已经在舞台坐标里，有些则围绕 (0,0)，
+            # 后者提升到主时间轴后需要平移，否则会跑到舞台外。
+            xs: list[float] = []
+            ys: list[float] = []
+            for layer in new_timeline.findall(f"{XFL}layers/{XFL}DOMLayer"):
+                for frame in layer.findall(f"{XFL}frames/{XFL}DOMFrame"):
+                    for el in frame.findall(f"{XFL}elements/*"):
+                        matrix = el.find(f"{XFL}matrix/{XFL}Matrix")
+                        if matrix is not None:
+                            xs.append(float(matrix.get("tx", "0") or 0))
+                            ys.append(float(matrix.get("ty", "0") or 0))
+
+            dx = dy = 0.0
+            if xs and ys:
+                cx = median(xs)
+                cy = median(ys)
+                if cx < stage_w * 0.3 and cy < stage_h * 0.3:
+                    dx = stage_w / 2.0 - cx
+                    dy = stage_h / 2.0 - cy
+
+            if dx or dy:
+                for layer in new_timeline.findall(f"{XFL}layers/{XFL}DOMLayer"):
+                    for frame in layer.findall(f"{XFL}frames/{XFL}DOMFrame"):
+                        for el in frame.findall(f"{XFL}elements/*"):
+                            matrix = el.find(f"{XFL}matrix/{XFL}Matrix")
+                            if matrix is not None:
+                                matrix.set("tx", str(float(matrix.get("tx", "0") or 0) + dx))
+                                matrix.set("ty", str(float(matrix.get("ty", "0") or 0) + dy))
+                            for key in ("centerPoint3DX", "centerPoint3DY"):
+                                if key in el.attrib:
+                                    delta = dx if key.endswith("X") else dy
+                                    try:
+                                        el.set(key, str(float(el.get(key)) + delta))
+                                    except Exception:
+                                        pass
+
+            timelines = dom.find(f"{XFL}timelines")
+            if timelines is None:
+                timelines = ET.SubElement(dom, f"{XFL}timelines")
+            for child in list(timelines):
+                timelines.remove(child)
+            timelines.append(new_timeline)
+
+            new_dom = ET.tostring(dom, encoding="utf-8", xml_declaration=True)
+            out_fla.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(out_fla, "w", zipfile.ZIP_DEFLATED) as zout:
+                for name in names:
+                    if name == "DOMDocument.xml":
+                        continue
+                    zout.writestr(name, zin.read(name))
+                zout.writestr("DOMDocument.xml", new_dom)
+        return True, str(out_fla)
+    except Exception as exc:
+        return False, str(exc)
 
 
 def make_stripped_svg(src: Path, out_dir: Path) -> Path:
@@ -990,13 +1102,17 @@ class ExportWorker(threading.Thread):
 
 class FlaWorker(threading.Thread):
     def __init__(self, app, tool: Toolchain, swf: Path, out_dir: Path,
-                 stop_event: threading.Event):
+                 stop_event: threading.Event,
+                 animation: SpriteAnimation | None = None,
+                 selected_mode: bool = False):
         super().__init__(daemon=True)
         self.app = app
         self.tool = tool
         self.swf = swf
         self.out_dir = out_dir
         self.stop_event = stop_event
+        self.animation = animation
+        self.selected_mode = selected_mode
 
     def run(self) -> None:
         self.app.post(("log", f"开始导出 FLA：{self.swf.name}（可能需要数分钟）"))
@@ -1005,6 +1121,22 @@ class FlaWorker(threading.Thread):
             on_line=lambda line: self.app.post(("log", line)),
             cancel=self.stop_event,
         )
+        if ok and self.selected_mode and self.animation is not None:
+            whole = Path(msg)
+            selected = whole.parent / f"{self.animation.file_label}_{self.animation.sprite_id}.fla"
+            self.app.post(("log", f"把选中动画提升为主时间轴：{self.animation.display_name}"))
+            ok2, msg2 = promote_fla_selected(
+                whole, self.animation.sprite_id, self.animation.label, selected
+            )
+            if ok2:
+                try:
+                    whole.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                msg = msg2
+                self.app.post(("log", f"已生成选中动画 FLA：{selected}"))
+            else:
+                self.app.post(("log", f"选中动画提升失败，保留整包 FLA：{msg2}"))
         self.app.post(("fla_done", ok, self.out_dir, msg))
 
 
@@ -2294,11 +2426,23 @@ class App(tk.Tk):
             messagebox.showerror(APP_TITLE, "未找到 FFDec，请先在「设置」里指定 ffdec-cli.exe。")
             self.open_settings()
             return
-        if not messagebox.askyesno(
-            APP_TITLE,
-            "导出 FLA 会用 FFDec 重建工程，单只约 1–10 分钟，文件较大。\n继续吗？",
-        ):
-            return
+        selected_mode = False
+        if self.current_anim is not None:
+            choice = messagebox.askyesnocancel(
+                APP_TITLE,
+                "导出 FLA 会用 FFDec 重建工程，单只约 1–10 分钟。\n\n"
+                "是：只导出当前选中的动画（推荐，主时间轴就是这个动画）\n"
+                "否：导出整个 SWF（主场景通常是待机，选中动画在库里的 Symbol）",
+            )
+            if choice is None:
+                return
+            selected_mode = bool(choice)
+        else:
+            if not messagebox.askyesno(
+                APP_TITLE,
+                "当前没有选中动画，将导出整个 SWF 的 FLA。\n单只约 1–10 分钟，继续吗？",
+            ):
+                return
         if self.source_mode_var.get():
             out_dir = self.current_job.path.parent / self._source_subdir() / "FLA"
         else:
@@ -2307,7 +2451,11 @@ class App(tk.Tk):
         self.stop_event = threading.Event()
         self.set_busy(True)
         self.log(f"开始导出 FLA：{self.current_job.path.name} → {out_dir}")
-        self.worker = FlaWorker(self, self.tool, self.current_job.path, out_dir, self.stop_event)
+        self.worker = FlaWorker(
+            self, self.tool, self.current_job.path, out_dir, self.stop_event,
+            animation=self.current_anim if selected_mode else None,
+            selected_mode=selected_mode,
+        )
         self.worker.start()
 
     # -- 忙碌状态 -----------------------------------------------------
