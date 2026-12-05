@@ -137,6 +137,51 @@ XFL = "{" + XFL_NS + "}"
 ET.register_namespace("", XFL_NS)
 
 
+def _read_sprite_dependencies(xml_path: Path) -> dict[int, set[int]]:
+    """从 FFDec 的 SWF XML 里读出每个 DefineSprite 直接引用的角色 ID。"""
+    root = ET.parse(str(xml_path)).getroot()
+    tags = root.find("tags")
+    sprites: dict[int, set[int]] = {}
+    if tags is None:
+        return sprites
+    for item in tags.findall("item"):
+        if item.get("type") != "DefineSpriteTag":
+            continue
+        sid = item.get("spriteId")
+        if not sid:
+            continue
+        refs: set[int] = set()
+        for sub in item.iter("item"):
+            if not sub.get("type", "").startswith("PlaceObject"):
+                continue
+            cid = sub.get("characterId")
+            if cid:
+                try:
+                    refs.add(int(cid))
+                except ValueError:
+                    pass
+        sprites[int(sid)] = refs
+    return sprites
+
+
+def compute_sprite_closure(xml_path: Path, sprite_id: int) -> tuple[set[int], set[int]]:
+    """返回 (选中 Sprite 的依赖闭包, 全部 Sprite ID)。"""
+    sprites = _read_sprite_dependencies(xml_path)
+    if sprite_id not in sprites:
+        return set(), set(sprites)
+    seen: set[int] = set()
+    stack = [sprite_id]
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        for child in sprites.get(current, ()):
+            if child in sprites and child not in seen:
+                stack.append(child)
+    return seen, set(sprites)
+
+
 def promote_fla_selected(whole_fla: Path, sprite_id: int, class_label: str,
                          out_fla: Path) -> tuple[bool, str]:
     """把 FLA 里选中的 Sprite 时间轴提升为主时间轴。
@@ -227,6 +272,52 @@ def promote_fla_selected(whole_fla: Path, sprite_id: int, class_label: str,
             for child in list(timelines):
                 timelines.remove(child)
             timelines.append(new_timeline)
+
+            # 校验引用闭包：FFDec 只导出主场景可达的符号，提升后的时间轴
+            # 可能引用不在库里的 Symbol，Animate 打开会直接报错。
+            lib_names = {
+                n[len("LIBRARY/"):-len(".xml")]
+                for n in names
+                if n.startswith("LIBRARY/") and n.endswith(".xml")
+            }
+            media_names = {
+                el.get("name") for el in dom.iter()
+                if el.tag in (f"{XFL}DOMBitmapItem", f"{XFL}DOMSoundItem")
+                and el.get("name")
+            }
+            missing: set[str] = set()
+            visited: set[str] = set()
+
+            def _check_refs(node):
+                for el in node.iter():
+                    tag = el.tag.split("}")[-1]
+                    if tag not in ("DOMSymbolInstance", "DOMBitmapInstance", "DOMSoundItem"):
+                        continue
+                    ref = el.get("libraryItemName")
+                    if not ref:
+                        continue
+                    if tag == "DOMSymbolInstance":
+                        if ref not in lib_names:
+                            missing.add(ref)
+                            continue
+                        if ref in visited:
+                            continue
+                        visited.add(ref)
+                        try:
+                            child_root = ET.fromstring(zin.read(f"LIBRARY/{ref}.xml"))
+                            child_tl = child_root.find(f".//{XFL}DOMTimeline")
+                            if child_tl is not None:
+                                _check_refs(child_tl)
+                        except Exception:
+                            missing.add(ref)
+                    elif tag == "DOMBitmapInstance":
+                        if ref not in media_names:
+                            missing.add(ref)
+
+            _check_refs(new_timeline)
+            if missing:
+                sample = ", ".join(sorted(missing)[:5])
+                return False, f"选中动画依赖的符号未包含在 FLA 中：{sample}（请重新解包/导出）"
 
             new_dom = ET.tostring(dom, encoding="utf-8", xml_declaration=True)
             out_fla.parent.mkdir(parents=True, exist_ok=True)
@@ -625,6 +716,59 @@ class Toolchain:
         if not fla_files:
             return False, "没有生成 .fla 文件\n" + "\n".join(lines[-12:])
         return True, str(fla_files[0])
+
+    def trim_swf_for_sprite(self, swf: Path, sprite_id: int, work_dir: Path,
+                            on_line=None, cancel: threading.Event | None = None
+                            ) -> tuple[bool, Path | None, int, str]:
+        """裁剪 SWF，只保留选中 Sprite 及其依赖闭包。
+
+        FFDec 的 FLA 导出只包含主场景可达的符号，选中动画的依赖经常不在其中，
+        导致 FLA 打开时报错。先裁剪 SWF，让选中动画成为可达符号树。
+        返回 (ok, 裁剪后SWF, 闭包大小, 错误信息)。
+        """
+        work_dir = Path(work_dir)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        xml_path = work_dir / "dump.xml"
+        trimmed = work_dir / "trim.swf"
+
+        if on_line:
+            on_line("读取 SWF 结构，计算动画依赖…")
+        code, lines = self.run_command(
+            [self.ffdec, "-swf2xml", str(swf), str(xml_path)],
+            on_line=on_line, cancel=cancel, timeout=600,
+        )
+        if cancel is not None and cancel.is_set():
+            return False, None, 0, "已取消"
+        if code != 0 or not xml_path.is_file():
+            return False, None, 0, "swf2xml 失败：" + "\n".join(lines[-8:])
+
+        try:
+            closure, all_sprites = compute_sprite_closure(xml_path, sprite_id)
+        except Exception as exc:
+            return False, None, 0, f"解析 SWF 结构失败：{exc}"
+        finally:
+            try:
+                xml_path.unlink()
+            except OSError:
+                pass
+
+        if not closure:
+            return False, None, 0, f"找不到 Sprite {sprite_id} 的依赖信息"
+
+        removed = sorted(all_sprites - closure)
+        if not removed:
+            return False, None, len(closure), "没有可裁剪的无关 Sprite"
+
+        if on_line:
+            on_line(f"保留 {len(closure)} 个相关 Sprite，移除 {len(removed)} 个无关 Sprite…")
+        cmd = [self.ffdec, "-removeCharacter", str(swf), str(trimmed)]
+        cmd.extend(str(x) for x in removed)
+        code, lines = self.run_command(cmd, on_line=on_line, cancel=cancel, timeout=600)
+        if cancel is not None and cancel.is_set():
+            return False, None, len(closure), "已取消"
+        if code != 0 or not trimmed.is_file():
+            return False, None, len(closure), "裁剪 SWF 失败：" + "\n".join(lines[-8:])
+        return True, trimmed, len(closure), ""
 
     # -- 尺寸 / 渲染 --------------------------------------------------
 
@@ -1145,22 +1289,52 @@ class FlaWorker(threading.Thread):
         self.app.post(("log", f"开始导出 FLA：{self.swf.name}（FFDec 导出期间不显示进度，请等待）"))
         started = time.time()
         beat = threading.Thread(
-            target=self._heartbeat, args=(started, "FFDec 重建工程中"), daemon=True
+            target=self._heartbeat, args=(started, "FLA 处理中"), daemon=True
         )
         beat.start()
+
+        cache_root = Path(self.app.cfg.get("cache_dir"))
+        work_key = hashlib.md5(
+            f"{self.swf}|{self.animation.sprite_id if self.animation else 0}|{time.time()}".encode("utf-8")
+        ).hexdigest()[:10]
+        work_dir = cache_root / "fla_work" / work_key
+        export_swf = self.swf
+        trimmed = False
+        promote = self.selected_mode and self.animation is not None
+
         try:
+            if promote:
+                ok_trim, trimmed_swf, closure_size, trim_msg = self.tool.trim_swf_for_sprite(
+                    self.swf, self.animation.sprite_id, work_dir,
+                    on_line=lambda line: self.app.post(("log", line)),
+                    cancel=self.stop_event,
+                )
+                if ok_trim and trimmed_swf is not None:
+                    export_swf = trimmed_swf
+                    trimmed = True
+                    self.app.post(("log", f"已裁剪依赖：保留 {closure_size} 个相关 Sprite，FLA 会包含完整符号树"))
+                elif trim_msg == "没有可裁剪的无关 Sprite":
+                    self.app.post(("log", "该动画依赖几乎覆盖全部符号，直接导出整包"))
+                else:
+                    self.app.post(("log", f"依赖裁剪失败（{trim_msg}），改为整包导出"))
+                    promote = False
+
             ok, msg = self.tool.export_fla(
-                self.swf, self.out_dir,
+                export_swf, self.out_dir,
                 on_line=lambda line: self.app.post(("log", line)),
                 cancel=self.stop_event,
             )
+        except Exception as exc:
+            ok, msg = False, str(exc)
         finally:
             self.stop_event.set()
             beat.join(timeout=2.0)
+            shutil.rmtree(work_dir, ignore_errors=True)
+
         elapsed = int(time.time() - started)
         self.app.post(("log", f"FFDec 导出结束，用时 {elapsed // 60} 分 {elapsed % 60:02d} 秒"))
 
-        if ok and self.selected_mode and self.animation is not None:
+        if ok and promote and self.animation is not None:
             whole = Path(msg)
             selected = whole.parent / f"{self.animation.file_label}_{self.animation.sprite_id}.fla"
             self.app.post(("log", f"把选中动画提升为主时间轴：{self.animation.display_name}"))
@@ -2393,6 +2567,20 @@ class App(tk.Tk):
             return job.path.parent / self._source_subdir()
         return Path(self.out_dir_var.get()) / self._pet_folder_name()
 
+    def _confirm_disk_space(self, path: Path, need_mb: int, action: str) -> bool:
+        try:
+            free = shutil.disk_usage(str(path)).free
+        except Exception:
+            return True
+        needed = need_mb * 1024 * 1024
+        if free >= needed:
+            return True
+        return messagebox.askyesno(
+            APP_TITLE,
+            f"{action}预计需要约 {need_mb} MB，但磁盘只剩 {human_size(free)}。\n"
+            f"空间不足会导致导出失败或文件损坏，仍要继续吗？",
+        )
+
     def export_current(self) -> None:
         if self.busy:
             return
@@ -2409,6 +2597,8 @@ class App(tk.Tk):
         frame = anim.frames[index]
         frame_no = frame.stem if frame.stem.isdigit() else str(index + 1)
         out_dir = self._export_out_dir()
+        if not self._confirm_disk_space(out_dir, 300, "导出当前帧"):
+            return
         out_dir.mkdir(parents=True, exist_ok=True)
         self.log(f"输出目录：{out_dir}")
         out_name = f"{anim.file_label}_{anim.sprite_id}_f{int(frame_no):03d}_{target}px.png"
@@ -2443,6 +2633,8 @@ class App(tk.Tk):
         ):
             return
         out_dir = self._export_out_dir()
+        if not self._confirm_disk_space(out_dir, max(400, count * 20), "导出全部帧"):
+            return
         out_dir.mkdir(parents=True, exist_ok=True)
         self.log(f"输出目录：{out_dir}")
         tasks: list[tuple[Path, Path]] = []
@@ -2503,6 +2695,8 @@ class App(tk.Tk):
             out_dir = self.current_job.path.parent / self._source_subdir() / "FLA"
         else:
             out_dir = Path(self.out_dir_var.get()) / "FLA" / self._pet_folder_name()
+        if not self._confirm_disk_space(out_dir, 1200, "导出 FLA（含依赖裁剪临时文件）"):
+            return
         out_dir.mkdir(parents=True, exist_ok=True)
         self.stop_event = threading.Event()
         self.set_busy(True)
