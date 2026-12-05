@@ -14,10 +14,12 @@
 
 - Windows 10/11（主要测试环境）
 - Python 3.10+（自带 Tkinter）
-- [JPEXS Free Flash Decompiler](https://github.com/jindrapetrik/jpexs-decompiler/releases) 26.x，需要其中的 `ffdec-cli`
+- [JPEXS Free Flash Decompiler](https://github.com/jindrapetrik/jpexs-decompiler/releases) **26.4 或更高**，需要其中的 `ffdec-cli.exe`
 - [ImageMagick](https://imagemagick.org/script/download.php) 7，需要 `magick`
 
 项目不依赖任何 pip 包。首次启动会尝试自动检测 FFDec / ImageMagick；找不到时点「设置」手动指定路径，程序会保存到 `config.json`。
+
+> **为什么必须 26.4+**：旧版 FFDec 在导出含复杂变形形状（morph shape）的宠物时，会在 `MorphShapeFixer.mergeSimilar` 里做 O(n²) 比较，实测 26.2.1 导出 133090 十分钟都跑不完，26.6.0 只需 20 秒。
 
 ## 下载
 
@@ -27,6 +29,10 @@ cd RocoCoverTool
 ```
 
 也可以直接下载仓库里的 `RocoCoverTool.py`、`启动.bat`、`调试启动.bat` 放到同一个文件夹。
+
+## 关于本地 FFDec 便携版
+
+`tools/ffdec-26.6.0/` 是可选的本机便携版（51 MB，未提交到 Git）。放进去后工具会优先使用它，并自动把低于 26.4 的外部 FFDec 切换过来。想自己放的话，下载 `ffdec_26.6.0.zip` 解压到 `tools/ffdec-26.6.0/` 即可，确保里面有 `ffdec-cli.exe`。
 
 ## 启动
 
@@ -84,7 +90,7 @@ FFDec 会为每个图形生成大量 `feGaussianBlur` 滤镜（发光、阴影�
 - **只导出当前选中的动画（推荐）**：FFDec 先重建整包，工具再把选中的 `Symbol <id>` 提升为 FLA 主时间轴。打开 FLA 就是当前动画，帧数、图层和嵌套符号都保留，和硕思导出的单动画 FLA 用法一致。
 - **整个 SWF**：主场景保持原来的待机/主时间轴，选中的动画在库里的 `Symbol <id>` 中，需要自己双击进入。
 
-默认输出到 `<资源目录>/导出/FLA/`（自定义模式则为 `<自定义目录>/FLA/<宠物>/`），单只约 1–10 分钟。FFDec 会同时生成 `D_fla`、`Spirit.as` 等伴随文件，**移动 FLA 时请一起移动**，再用 Adobe Animate 打开。
+默认输出到 `<资源目录>/导出/FLA/`（自定义模式则为 `<自定义目录>/FLA/<宠物>/`），单只约 20 秒–2 分钟（FFDec 26.6）。FFDec 会同时生成 `D_fla`、`Spirit.as` 等伴随文件，**移动 FLA 时请一起移动**，再用 Adobe Animate 打开。
 
 选中的动画会按舞台中心摆放；如果某个攻击特效比 960×560 舞台更宽，边缘可能被裁掉，可以在 Animate 里移动内容或加大舞台尺寸。
 
@@ -105,6 +111,9 @@ FFDec 会为每个图形生成大量 `feGaussianBlur` 滤镜（发光、阴影�
 - 工具只读取 SWF，不会修改原文件；写出的图片/FLA 是新增的 `导出` 子目录。
 
 ## 常见问题
+
+**导出 FLA 卡住不动？**
+先看「运行日志」里的 `FFDec: JPEXS ... v26.x.x`。低于 26.4 的版本在复杂宠物上会卡在变形形状修复，请用自带的 `tools/ffdec-26.6.0/ffdec-cli.exe`（工具会自动切换）。导出期间 FFDec 不输出进度，状态栏会显示「FFDec 重建工程中 · 已用时 x 分 xx 秒」，超过 30 分钟会自动终止。
 
 **预览是空白的？**
 某些帧本身是空帧/只有特效；拖动前后帧看看。若画面有内容但全透明，点「精确预览（慢）」查看带滤镜的完整效果。

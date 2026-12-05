@@ -59,6 +59,7 @@ EXPORT_DIR = BASE_DIR / "导出"
 PREVIEW_DIR = CACHE_DIR / "preview"
 MAX_TARGET = 8192
 MIN_TARGET = 256
+FLA_TIMEOUT_SECONDS = 1800
 CREATE_NO_WINDOW = 0x08000000
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -274,6 +275,11 @@ def creation_flags() -> int:
 # ---------------------------------------------------------------------------
 
 def detect_ffdec() -> str:
+    # 优先用工具目录自带的便携版：26.2 及更早版本在部分 SWF 上
+    # 的 morph shape 修复会卡到无法完成，26.4+ 才修好。
+    bundled = BASE_DIR / "tools" / "ffdec-26.6.0" / "ffdec-cli.exe"
+    if bundled.is_file():
+        return str(bundled)
     for name in ("ffdec-cli.exe", "ffdec-cli"):
         found = shutil.which(name)
         if found:
@@ -537,6 +543,14 @@ class Toolchain:
             if "JPEXS" in clean:
                 return clean
         return strip_ansi((out or err).splitlines()[0] if (out or err) else "未知版本")
+
+    def ffdec_version(self) -> tuple[int, ...]:
+        """返回 (主, 次, 修订)；解析失败返回 ()。"""
+        text = self.probe_ffdec()
+        match = re.search(r"v?(\d+)\.(\d+)(?:\.(\d+))?", text)
+        if not match:
+            return ()
+        return tuple(int(g) for g in match.groups() if g is not None)
 
     def probe_magick(self) -> str:
         if not self.magick_ok:
@@ -1114,13 +1128,38 @@ class FlaWorker(threading.Thread):
         self.animation = animation
         self.selected_mode = selected_mode
 
+    def _heartbeat(self, started: float, phase: str) -> None:
+        """FFDec 导出期间不输出任何进度，用计时心跳让界面看起来没死。"""
+        while not self.stop_event.is_set():
+            elapsed = int(time.time() - started)
+            if elapsed >= FLA_TIMEOUT_SECONDS:
+                self.app.post(("log", f"FLA 导出超过 {FLA_TIMEOUT_SECONDS // 60} 分钟，自动终止"))
+                self.tool.terminate_current()
+                return
+            mins, secs = divmod(elapsed, 60)
+            self.app.post(("fla_heartbeat", f"{phase} · 已用时 {mins} 分 {secs:02d} 秒"))
+            if self.stop_event.wait(1.0):
+                return
+
     def run(self) -> None:
-        self.app.post(("log", f"开始导出 FLA：{self.swf.name}（可能需要数分钟）"))
-        ok, msg = self.tool.export_fla(
-            self.swf, self.out_dir,
-            on_line=lambda line: self.app.post(("log", line)),
-            cancel=self.stop_event,
+        self.app.post(("log", f"开始导出 FLA：{self.swf.name}（FFDec 导出期间不显示进度，请等待）"))
+        started = time.time()
+        beat = threading.Thread(
+            target=self._heartbeat, args=(started, "FFDec 重建工程中"), daemon=True
         )
+        beat.start()
+        try:
+            ok, msg = self.tool.export_fla(
+                self.swf, self.out_dir,
+                on_line=lambda line: self.app.post(("log", line)),
+                cancel=self.stop_event,
+            )
+        finally:
+            self.stop_event.set()
+            beat.join(timeout=2.0)
+        elapsed = int(time.time() - started)
+        self.app.post(("log", f"FFDec 导出结束，用时 {elapsed // 60} 分 {elapsed % 60:02d} 秒"))
+
         if ok and self.selected_mode and self.animation is not None:
             whole = Path(msg)
             selected = whole.parent / f"{self.animation.file_label}_{self.animation.sprite_id}.fla"
@@ -1419,7 +1458,24 @@ class App(tk.Tk):
     def _probe_tools_async(self) -> None:
         def work():
             if self.tool.ffdec_ok:
-                self.post(("log", "FFDec: " + self.tool.probe_ffdec()))
+                text = self.tool.probe_ffdec()
+                self.post(("log", "FFDec: " + text))
+                version = self.tool.ffdec_version()
+                if version and version < (26, 4):
+                    bundled = BASE_DIR / "tools" / "ffdec-26.6.0" / "ffdec-cli.exe"
+                    if bundled.is_file() and Path(self.tool.ffdec) != bundled:
+                        self.tool.ffdec = str(bundled)
+                        self.cfg.set("ffdec", str(bundled))
+                        self.cfg.save()
+                        self.post(("log",
+                                   "当前 FFDec 低于 26.4，导出 FLA 在复杂宠物上会卡住；"
+                                   "已自动切换到自带的 FFDec 26.6。"))
+                    else:
+                        self.post((
+                            "log",
+                            "警告：FFDec 低于 26.4，导出 FLA 在复杂宠物上可能长时间卡住。"
+                            "建议升级到 26.6 或更高。",
+                        ))
             else:
                 self.post(("log", "未找到 FFDec，请点「设置」指定 ffdec-cli.exe"))
             if self.tool.magick_ok:
@@ -2677,6 +2733,8 @@ class App(tk.Tk):
             self.status_var.set("已停止" if canceled else "导出完成")
             self.log(f"导出结束：成功 {success}/{total}" + ("（已停止）" if canceled else ""))
             self.refresh_queue_summary()
+        elif kind == "fla_heartbeat":
+            self.status_var.set(event[1])
         elif kind == "fla_done":
             _, ok, out_dir, msg = event
             self.set_busy(False)
