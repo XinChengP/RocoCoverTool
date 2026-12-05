@@ -8,6 +8,9 @@ config.json
 cache/
 导出/
 
+# Bundled third-party binaries (download separately, see README)
+tools/
+
 # Game assets / exports
 *.swf
 *.fla
