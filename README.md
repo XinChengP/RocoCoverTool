@@ -16,8 +16,9 @@
 - Python 3.10+（自带 Tkinter）
 - [JPEXS Free Flash Decompiler](https://github.com/jindrapetrik/jpexs-decompiler/releases) **26.4 或更高**，需要其中的 `ffdec-cli.exe`
 - [ImageMagick](https://imagemagick.org/script/download.php) 7，需要 `magick`
+- [FFmpeg](https://ffmpeg.org/download.html)（可选，导出 MOV 时需要；需要带 prores/qtrle 的完整构建）
 
-项目不依赖任何 pip 包。首次启动会尝试自动检测 FFDec / ImageMagick；找不到时点「设置」手动指定路径，程序会保存到 `config.json`。
+项目不依赖任何 pip 包。启动时会自动检测 FFDec / ImageMagick / FFmpeg；找不到时点「设置」手动指定路径，程序会保存到 `config.json`。本机会优先使用 `W:\dandanplay\ffmpeg\ffmpeg.exe` 这类已有的完整构建。
 
 > **为什么必须 26.4+**：旧版 FFDec 在导出含复杂变形形状（morph shape）的宠物时，会在 `MorphShapeFixer.mergeSimilar` 里做 O(n²) 比较，实测 26.2.1 导出 133090 十分钟都跑不完，26.6.0 只需 20 秒。
 
@@ -95,6 +96,23 @@ FFDec 会为每个图形生成大量 `feGaussianBlur` 滤镜（发光、阴影�
 - **导出保留滤镜（慢）**：默认开启，正式出图保留完整效果；如果只想要快速批量出图，可以取消勾选。
 
 「导出该动画全部帧」会按目标尺寸自动决定并行数量（4096 以下最多 4 路），去滤镜模式下 8 帧约 8 秒。
+
+## 导出 MOV 视频
+
+选中一个动画后点 **「导出 MOV」**，可以把整段动画渲染成视频：
+
+- 分辨率最长边可选 1280 / 1920 / 2560 / 3840；
+- 帧率默认取 SWF 源帧率（通常 24fps），可手动改；
+- 编码：
+  - **ProRes 4444（透明）**：带 alpha，推荐给 Premiere / Photoshop / AE；
+  - **QuickTime RLE（透明）**：无损 RLE，文件更大；
+  - **H.264（不透明）**：体积小，但透明通道会丢失；
+  - ProRes 质量可选「小体积 / 标准 / 高画质」；
+- 所有帧使用同一原始画布、不裁边，播放不会抖；
+- 默认去滤镜快速渲染；勾选「保留滤镜」会保留发光/阴影，但每帧渲染明显更慢；
+- 输出到 `导出/视频/<动画名>_<SpriteID>_<尺寸>px.mov`。
+
+MOV 依赖 FFmpeg。启动时自动检测；找不到时在「设置」里指定 `ffmpeg.exe`。
 
 ## 导出 FLA（可选）
 
