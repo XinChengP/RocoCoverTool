@@ -1575,6 +1575,7 @@ class App(tk.Tk):
         if str(self.cfg.get("target_size")) not in ("2048", "4096", "6000", "8192"):
             self.size_var.set("自定义")
         self.trim_var = tk.BooleanVar(value=bool(self.cfg.get("trim", True)))
+        self.layered_mode_var = tk.BooleanVar(value=False)
         self.export_filters_var = tk.BooleanVar(value=True)
         self.frame_var = tk.IntVar(value=1)
         self.frame_scale_var = tk.DoubleVar(value=1)
@@ -1854,7 +1855,7 @@ class App(tk.Tk):
             frame,
             columns=("label", "id", "frames"),
             show="headings",
-            selectmode="browse",
+            selectmode="extended",
             height=10,
         )
         for key, text, width, anchor in (
@@ -1936,15 +1937,18 @@ class App(tk.Tk):
         )
         self.custom_spin.grid(row=0, column=3, padx=(6, 0))
         self.custom_spin.configure(state="disabled")
-        ttk.Checkbutton(opts, text="裁掉透明边", variable=self.trim_var).grid(
-            row=0, column=4, padx=(12, 0)
-        )
+        self.trim_check = ttk.Checkbutton(opts, text="裁掉透明边", variable=self.trim_var)
+        self.trim_check.grid(row=0, column=4, padx=(12, 0))
         ttk.Button(
             opts, text="精确预览（慢）", command=self.exact_preview,
         ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
         ttk.Checkbutton(
             opts, text="导出保留滤镜（慢）", variable=self.export_filters_var,
         ).grid(row=1, column=2, columnspan=3, sticky="w", pady=(4, 0))
+        ttk.Checkbutton(
+            opts, text="保留原始画布（不裁边）",
+            variable=self.layered_mode_var, command=self._on_layered_mode,
+        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(2, 0))
 
         self.estimate_var = tk.StringVar(value="预计尺寸：—")
         ttk.Label(frame, textvariable=self.estimate_var).grid(
@@ -1959,6 +1963,10 @@ class App(tk.Tk):
         self.btn_export.pack(side="left")
         self.btn_export_all = ttk.Button(actions, text="导出该动画全部帧", command=self.export_all)
         self.btn_export_all.pack(side="left", padx=4)
+        self.btn_export_selected = ttk.Button(
+            actions, text="导出所选首帧", command=self.export_selected_animations
+        )
+        self.btn_export_selected.pack(side="left", padx=4)
         self.btn_fla = ttk.Button(actions, text="导出 FLA", command=self.export_fla)
         self.btn_fla.pack(side="left", padx=4)
         ttk.Button(actions, text="打开导出目录", command=self.open_output_dir).pack(side="right")
@@ -2371,11 +2379,20 @@ class App(tk.Tk):
         self._update_estimate()
 
     def _update_estimate(self) -> None:
-        if not self.current_native or max(self.current_native) <= 0:
-            self.estimate_var.set("预计尺寸：—")
-            return
         target = self._parse_target(silent=True)
         if target is None:
+            self.estimate_var.set("预计尺寸：—")
+            return
+        if self.layered_mode_var.get() and self.current_anim is not None and self.current_anim.frames:
+            svg = self.current_anim.frames[self.current_frame_index]
+            canvas_w, canvas_h = Toolchain._svg_canvas_size(svg)
+            scale = target / max(canvas_w, canvas_h)
+            self.estimate_var.set(
+                f"原始画布：{int(round(canvas_w * scale))} × {int(round(canvas_h * scale))} px"
+                f"（原生 {canvas_w}×{canvas_h}，不裁边）"
+            )
+            return
+        if not self.current_native or max(self.current_native) <= 0:
             self.estimate_var.set("预计尺寸：—")
             return
         native_w, native_h = self.current_native
@@ -2567,6 +2584,30 @@ class App(tk.Tk):
             return job.path.parent / self._source_subdir()
         return Path(self.out_dir_var.get()) / self._pet_folder_name()
 
+    def _export_target_dir(self) -> Path:
+        base = self._export_out_dir()
+        if self.layered_mode_var.get():
+            return base / "原始画布"
+        return base
+
+    def _export_trim(self) -> bool:
+        if self.layered_mode_var.get():
+            return False
+        return bool(self.trim_var.get())
+
+    def _on_layered_mode(self) -> None:
+        layered = bool(self.layered_mode_var.get())
+        if layered:
+            self.trim_var.set(False)
+            self.trim_check.configure(state="disabled")
+            self.log("保留原始画布：同一动画的各帧画布一致；不同精灵的画布可能不同，叠层时仍需对齐")
+            self.status_var.set("已开启保留原始画布")
+        else:
+            self.trim_check.configure(state="normal")
+            self.trim_var.set(True)
+            self.log("已关闭保留原始画布，恢复裁掉透明边")
+        self._update_estimate()
+
     def _confirm_disk_space(self, path: Path, need_mb: int, action: str) -> bool:
         try:
             free = shutil.disk_usage(str(path)).free
@@ -2596,7 +2637,7 @@ class App(tk.Tk):
         index = self.current_frame_index
         frame = anim.frames[index]
         frame_no = frame.stem if frame.stem.isdigit() else str(index + 1)
-        out_dir = self._export_out_dir()
+        out_dir = self._export_target_dir()
         if not self._confirm_disk_space(out_dir, 300, "导出当前帧"):
             return
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -2632,7 +2673,7 @@ class App(tk.Tk):
             f"模式：{mode}\n预计约 {estimate} 秒，可能产生较大文件。继续吗？",
         ):
             return
-        out_dir = self._export_out_dir()
+        out_dir = self._export_target_dir()
         if not self._confirm_disk_space(out_dir, max(400, count * 20), "导出全部帧"):
             return
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -2647,6 +2688,54 @@ class App(tk.Tk):
                 return
         self._start_export(tasks, target)
 
+    def export_selected_animations(self) -> None:
+        """把动画列表里多选的动画各导出首帧；保留原始画布时不裁边。"""
+        if self.busy:
+            return
+        if self.playing:
+            self.pause_playback(update_preview=False)
+        selected = [
+            self.anim_map[iid]
+            for iid in self.anim_tree.selection()
+            if iid in self.anim_map
+        ]
+        if not selected:
+            if self.current_anim is None:
+                messagebox.showinfo(APP_TITLE, "请先在动画列表里选择动画。")
+                return
+            selected = [self.current_anim]
+        target = self._parse_target()
+        if target is None:
+            return
+
+        out_dir = self._export_target_dir()
+        layered = bool(self.layered_mode_var.get())
+        mode_text = "保留原始画布（不裁边）" if layered else "裁掉透明边"
+        if not messagebox.askyesno(
+            APP_TITLE,
+            f"将导出 {len(selected)} 个动画的首帧，最长边 {target}px。\n"
+            f"布局：{mode_text}\n继续吗？",
+        ):
+            return
+        if not self._confirm_disk_space(out_dir, max(300, len(selected) * 20), "批量导出首帧"):
+            return
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self.log(f"输出目录：{out_dir}")
+        tasks: list[tuple[Path, Path]] = []
+        for anim in selected:
+            index = self.current_frame_index if anim.path == getattr(self.current_anim, "path", None) else 0
+            index = max(0, min(len(anim.frames) - 1, index))
+            frame = anim.frames[index]
+            frame_no = frame.stem if frame.stem.isdigit() else str(index + 1)
+            name = f"{anim.file_label}_{anim.sprite_id}_f{int(frame_no):03d}_{target}px.png"
+            tasks.append((frame, out_dir / name))
+
+        if any(p.exists() for _, p in tasks):
+            if not messagebox.askyesno(APP_TITLE, "有同名文件已存在，继续会覆盖。继续吗？"):
+                return
+        self._start_export(tasks, target)
+
     def _start_export(self, tasks: list[tuple[Path, Path]], target: int) -> None:
         if not self.tool.magick_ok:
             messagebox.showerror(APP_TITLE, "未找到 ImageMagick，请先在「设置」里指定 magick.exe。")
@@ -2656,9 +2745,10 @@ class App(tk.Tk):
         self.set_busy(True)
         self.export_progress.configure(maximum=max(1, len(tasks)), value=0)
         mode = "保留滤镜" if self.export_filters_var.get() else "去滤镜快速导出"
-        self.log(f"开始导出 {len(tasks)} 帧，最长边 {target}px，{mode}…")
+        layout = "原始画布" if self.layered_mode_var.get() else "裁边"
+        self.log(f"开始导出 {len(tasks)} 帧，最长边 {target}px，{mode}，{layout}…")
         self.worker = ExportWorker(
-            self, self.tool, tasks, target, bool(self.trim_var.get()), self.stop_event,
+            self, self.tool, tasks, target, self._export_trim(), self.stop_event,
             use_filters=bool(self.export_filters_var.get()),
             strip_dir=Path(self.cfg.get("cache_dir")) / "preview" / "stripped",
         )
@@ -2716,7 +2806,8 @@ class App(tk.Tk):
             self.pause_playback(update_preview=False)
         state = "disabled" if busy else "normal"
         for widget in (self.btn_add_swf, self.btn_add_folder, self.btn_batch,
-                       self.btn_clear, self.btn_export, self.btn_export_all, self.btn_fla):
+                       self.btn_clear, self.btn_export, self.btn_export_all,
+                       self.btn_export_selected, self.btn_fla):
             try:
                 widget.configure(state=state)
             except Exception:
