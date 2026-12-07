@@ -388,6 +388,52 @@ def detect_ffdec() -> str:
     return ""
 
 
+def detect_ffmpeg() -> str:
+    """找一个可用的 ffmpeg：优先 PATH，其次常见软件自带的 full build。"""
+    for name in ("ffmpeg.exe", "ffmpeg"):
+        found = shutil.which(name)
+        if found:
+            return found
+
+    bundled = BASE_DIR / "tools" / "ffmpeg" / "ffmpeg.exe"
+    if bundled.is_file():
+        return str(bundled)
+
+    candidates: list[Path] = []
+    # 常见播放器/剪辑软件自带的 ffmpeg（多数是 full build，带 prores/alpha 支持）
+    for drive in ("W:", "C:", "D:", "E:"):
+        candidates.extend([
+            Path(f"{drive}/dandanplay/ffmpeg/ffmpeg.exe"),
+            Path(f"{drive}/Program Files/ffmpeg/bin/ffmpeg.exe"),
+            Path(f"{drive}/ffmpeg/bin/ffmpeg.exe"),
+        ])
+    try:
+        for base_dir in (Path("W:/jianying"), Path("C:/Program Files"), Path("W:/Program Files")):
+            if not base_dir.is_dir():
+                continue
+            for candidate in base_dir.glob("*/**/ffmpeg.exe"):
+                candidates.append(candidate)
+                if len(candidates) > 40:
+                    break
+    except OSError:
+        pass
+
+    for candidate in candidates:
+        try:
+            if not candidate.is_file():
+                continue
+            proc = subprocess.run(
+                [str(candidate), "-hide_banner", "-version"],
+                capture_output=True, text=True, timeout=15,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if proc.returncode == 0:
+                return str(candidate)
+        except Exception:
+            continue
+    return ""
+
+
 def detect_magick() -> str:
     for name in ("magick.exe", "magick"):
         found = shutil.which(name)
@@ -414,6 +460,7 @@ class Config:
     DEFAULTS = {
         "ffdec": "",
         "magick": "",
+        "ffmpeg": "",
         "output_dir": str(EXPORT_DIR),
         "output_mode": "source",
         "source_subdir": "导出",
@@ -436,7 +483,7 @@ class Config:
             except Exception:
                 pass
 
-        for key in ("ffdec", "magick"):
+        for key in ("ffdec", "magick", "ffmpeg"):
             path = self.data.get(key) or ""
             if path and not Path(path).is_file():
                 self.data[key] = ""
@@ -444,6 +491,8 @@ class Config:
             self.data["ffdec"] = detect_ffdec()
         if not self.data.get("magick"):
             self.data["magick"] = detect_magick()
+        if not self.data.get("ffmpeg"):
+            self.data["ffmpeg"] = detect_ffmpeg()
 
         for key, fallback in (("output_dir", EXPORT_DIR), ("cache_dir", CACHE_DIR)):
             value = Path(str(self.data.get(key) or fallback))
@@ -487,6 +536,7 @@ class Toolchain:
     def __init__(self, cfg: Config):
         self.ffdec = cfg.get("ffdec", "") or ""
         self.magick = cfg.get("magick", "") or ""
+        self.ffmpeg = cfg.get("ffmpeg", "") or ""
         self.current_proc: subprocess.Popen | None = None
         self._proc_lock = threading.Lock()
 
@@ -497,6 +547,10 @@ class Toolchain:
     @property
     def magick_ok(self) -> bool:
         return bool(self.magick and Path(self.magick).is_file())
+
+    @property
+    def ffmpeg_ok(self) -> bool:
+        return bool(self.ffmpeg and Path(self.ffmpeg).is_file())
 
     @property
     def ready(self) -> bool:
@@ -649,6 +703,81 @@ class Toolchain:
         code, out, err = self.run_capture([self.magick, "-version"], timeout=20)
         first = strip_ansi(out.splitlines()[0]) if out else strip_ansi(err.splitlines()[0] if err else "未知版本")
         return first
+
+    def probe_ffmpeg(self) -> str:
+        if not self.ffmpeg_ok:
+            return "未找到 ffmpeg.exe"
+        code, out, err = self.run_capture(
+            [self.ffmpeg, "-hide_banner", "-version"], timeout=20
+        )
+        first = strip_ansi(out.splitlines()[0]) if out else strip_ansi(
+            err.splitlines()[0] if err else "未知版本"
+        )
+        return first
+
+    # -- 视频 ---------------------------------------------------------
+
+    def encode_mov(self, frames: list[Path], out_mov: Path, fps: float,
+                   codec: str = "prores4444", size: tuple[int, int] | None = None,
+                   cancel: threading.Event | None = None,
+                   on_line=None, bits_per_mb: int = 4000) -> tuple[bool, str]:
+        """用 ffmpeg 把 PNG 序列编码成带 alpha 的 MOV。
+
+        codec: prores4444（画质好、体积大）或 qtrle（无损 RLE、体积更大但兼容性强）
+        """
+        if not self.ffmpeg_ok:
+            return False, "未配置 ffmpeg"
+        frames = [Path(p) for p in frames if Path(p).is_file()]
+        if not frames:
+            return False, "没有可用帧"
+
+        out_mov = Path(out_mov)
+        out_mov.parent.mkdir(parents=True, exist_ok=True)
+        work = out_mov.parent / f".frames_{out_mov.stem}"
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True, exist_ok=True)
+
+        try:
+            for index, src in enumerate(frames):
+                target = work / f"f{index:05d}.png"
+                try:
+                    shutil.copy2(src, target)
+                except OSError as exc:
+                    return False, f"复制帧失败：{exc}"
+
+            fps_value = max(1.0, min(60.0, float(fps or 24)))
+            cmd = [
+                self.ffmpeg, "-hide_banner", "-y",
+                "-framerate", f"{fps_value:.4f}",
+                "-i", str(work / "f%05d.png"),
+            ]
+            if size and size[0] > 0 and size[1] > 0:
+                cmd += ["-vf", f"scale={size[0]}:{size[1]}:flags=lanczos"]
+            if codec == "qtrle":
+                cmd += ["-c:v", "qtrle", "-pix_fmt", "argb"]
+            elif codec == "h264":
+                cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        "-crf", "18", "-preset", "medium"]
+            else:
+                cmd += ["-c:v", "prores_ks", "-profile:v", "4444",
+                        "-pix_fmt", "yuva444p10le", "-vendor", "apl0",
+                        "-bits_per_mb", str(max(800, int(bits_per_mb)))]
+            cmd += ["-an", str(out_mov)]
+
+            code, lines = self.run_command(
+                cmd,
+                on_line=lambda line: on_line(line) if on_line else None,
+                cancel=cancel,
+                timeout=1800,
+            )
+            if code == -999:
+                return False, "已取消"
+            if code != 0 or not out_mov.is_file() or out_mov.stat().st_size == 0:
+                detail = "\n".join(lines[-6:])
+                return False, "ffmpeg 编码失败：" + detail
+            return True, str(out_mov)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
 
     # -- 解包 ---------------------------------------------------------
 
@@ -1086,6 +1215,30 @@ class SpriteAnimation:
         return (rank, -len(anim.frames), label)
 
 
+def playback_cache_dir(anim: SpriteAnimation, cache_root: Path, long_edge: int = 420) -> Path:
+    """播放缓存目录；MOV 导出复用它里面的内容裁剪框。"""
+    stat = anim.path.stat()
+    key = hashlib.md5(
+        f"v2|{anim.path}|{stat.st_mtime_ns}|{len(anim.frames)}|{long_edge}".encode("utf-8")
+    ).hexdigest()[:12]
+    return Path(cache_root) / "playback" / key
+
+
+def playback_crop_for(anim: SpriteAnimation, cache_root: Path) -> tuple[int, int, int, int] | None:
+    """读取播放缓存 meta 里的 crop（画布坐标）；没有就返回 None。"""
+    meta_path = playback_cache_dir(anim, cache_root) / "meta.json"
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        crop = meta.get("crop")
+        if isinstance(crop, list) and len(crop) == 4:
+            bx, by, bw, bh = (int(v) for v in crop)
+            if bw > 0 and bh > 0:
+                return bx, by, bw, bh
+    except Exception:
+        pass
+    return None
+
+
 @dataclass
 class SwfJob:
     path: Path
@@ -1368,6 +1521,129 @@ class ExportWorker(threading.Thread):
         self.app.post(("export_done", success, total, self.stop_event.is_set()))
 
 
+class MovieWorker(threading.Thread):
+    """把选中动画渲染成带 alpha 的 MOV（ProRes 4444 / QuickTime RLE）。"""
+
+    def __init__(self, app, tool: Toolchain, anim: SpriteAnimation, out_mov: Path,
+                 target: int, fps: float, codec: str, trim: bool,
+                 use_filters: bool, strip_dir: Path, stop_event: threading.Event,
+                 crop: tuple[int, int, int, int] | None = None,
+                 bits_per_mb: int = 4000):
+        super().__init__(daemon=True)
+        self.app = app
+        self.tool = tool
+        self.anim = anim
+        self.out_mov = Path(out_mov)
+        self.target = target
+        self.fps = fps
+        self.codec = codec
+        self.trim = trim
+        self.use_filters = use_filters
+        self.strip_dir = strip_dir
+        self.stop_event = stop_event
+        self.crop = crop
+        self.bits_per_mb = bits_per_mb
+
+    def run(self) -> None:
+        total = len(self.anim.frames)
+        if total == 0:
+            self.app.post(("movie_done", False, self.out_mov, "没有可用帧"))
+            return
+
+        staging = self.out_mov.parent / f".mov_{self.out_mov.stem}"
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True, exist_ok=True)
+        rendered: list[Path] = []
+        size = None
+
+        try:
+            self.app.post(("log", f"开始导出 MOV：{self.anim.display_name}，{total} 帧 @ {self.fps:.0f}fps"))
+            prepared: list[Path] = []
+            for frame in self.anim.frames:
+                if self.stop_event.is_set():
+                    self.app.post(("movie_done", False, self.out_mov, "已取消"))
+                    return
+                prepared.append(
+                    make_stripped_svg(frame, self.strip_dir) if not self.use_filters else frame
+                )
+
+            workers = 2 if self.use_filters else 4
+            dims_by_index: dict[int, tuple[int, int]] = {}
+            done = 0
+
+            if self.crop:
+                bx, by, bw, bh = self.crop
+                scale = self.target / max(bw, bh)
+                percent = scale * 100.0
+                out_w = max(1, int(round(bw * scale)))
+                out_h = max(1, int(round(bh * scale)))
+                crop_x = max(0, int(round(bx * scale)))
+                crop_y = max(0, int(round(by * scale)))
+                size = (out_w, out_h)
+                self.app.post(("log", f"使用播放裁剪框 {bw}×{bh}，输出 {out_w}×{out_h}"))
+
+                def render_one(svg: Path, out_png: Path):
+                    ok, msg = self.tool.render_playback_frame(
+                        svg, out_png, percent, out_w, out_h, crop_x, crop_y
+                    )
+                    return ok, (out_w, out_h), msg
+            else:
+                self.app.post(("log", "使用完整画布（未找到播放裁剪缓存）"))
+
+                def render_one(svg: Path, out_png: Path):
+                    return self.tool.render_export(svg, out_png, self.target, self.trim)
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {
+                    pool.submit(render_one, svg, staging / f"f{index:05d}.png"): index
+                    for index, svg in enumerate(prepared)
+                }
+                for future in as_completed(futures):
+                    if self.stop_event.is_set():
+                        for pending in futures:
+                            pending.cancel()
+                        self.app.post(("movie_done", False, self.out_mov, "已取消"))
+                        return
+                    index = futures[future]
+                    try:
+                        ok, dims, msg = future.result()
+                    except Exception as exc:
+                        ok, dims, msg = False, (0, 0), str(exc)
+                    if not ok:
+                        for pending in futures:
+                            pending.cancel()
+                        self.app.post(("log", f"视频帧渲染失败（{index + 1}/{total}）：{msg}"))
+                        self.app.post(("movie_done", False, self.out_mov, msg))
+                        return
+                    dims_by_index[index] = dims
+                    done += 1
+                    self.app.post(("movie_progress", done, total,
+                                   Path(self.anim.frames[index]).name))
+
+            rendered = [staging / f"f{index:05d}.png" for index in range(total)]
+            if not all(p.is_file() for p in rendered):
+                self.app.post(("movie_done", False, self.out_mov, "视频帧不完整"))
+                return
+            size = dims_by_index.get(0) or next(iter(dims_by_index.values()), None)
+
+            if not rendered:
+                self.app.post(("movie_done", False, self.out_mov, "没有成功渲染任何帧"))
+                return
+
+            self.app.post(("log", f"渲染完成，开始 ffmpeg 编码（{self.codec}）…"))
+            ok, msg = self.tool.encode_mov(
+                rendered, self.out_mov, self.fps, codec=self.codec, size=size,
+                cancel=self.stop_event,
+                on_line=lambda line: self.app.post(("log", line)),
+                bits_per_mb=self.bits_per_mb,
+            )
+            self.app.post(("movie_done", ok, self.out_mov, msg))
+        except Exception as exc:
+            self.app.post(("movie_done", False, self.out_mov, str(exc)))
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
 class FlaWorker(threading.Thread):
     def __init__(self, app, tool: Toolchain, swf: Path, out_dir: Path,
                  stop_event: threading.Event,
@@ -1481,11 +1757,7 @@ class PlaybackWorker(threading.Thread):
         self.long_edge = long_edge
 
     def _cache_dir(self) -> Path:
-        stat = self.anim.path.stat()
-        key = hashlib.md5(
-            f"v2|{self.anim.path}|{stat.st_mtime_ns}|{len(self.anim.frames)}|{self.long_edge}".encode("utf-8")
-        ).hexdigest()[:12]
-        return self.cache_root / "playback" / key
+        return playback_cache_dir(self.anim, self.cache_root, self.long_edge)
 
     def _frame_paths(self, out_dir: Path) -> list[Path]:
         return [out_dir / f"{i + 1:04d}.png" for i in range(len(self.anim.frames))]
@@ -1767,6 +2039,10 @@ class App(tk.Tk):
                 self.post(("log", "ImageMagick: " + self.tool.probe_magick()))
             else:
                 self.post(("log", "未找到 ImageMagick，请点「设置」指定 magick.exe"))
+            if self.tool.ffmpeg_ok:
+                self.post(("log", "FFmpeg: " + self.tool.probe_ffmpeg()))
+            else:
+                self.post(("log", "未找到 FFmpeg，MOV 导出不可用；可在「设置」指定 ffmpeg.exe"))
         threading.Thread(target=work, daemon=True).start()
 
     # -- 布局 ---------------------------------------------------------
@@ -2077,6 +2353,8 @@ class App(tk.Tk):
             actions, text="导出所选首帧", command=self.export_selected_animations
         )
         self.btn_export_selected.pack(side="left", padx=4)
+        self.btn_mov = ttk.Button(actions, text="导出 MOV", command=self.export_mov)
+        self.btn_mov.pack(side="left", padx=4)
         self.btn_fla = ttk.Button(actions, text="导出 FLA", command=self.export_fla)
         self.btn_fla.pack(side="left", padx=4)
         ttk.Button(actions, text="打开导出目录", command=self.open_output_dir).pack(side="right")
@@ -2872,6 +3150,60 @@ class App(tk.Tk):
         )
         self.worker.start()
 
+    def export_mov(self) -> None:
+        if self.busy:
+            return
+        if self.current_anim is None or not self.current_anim.frames:
+            messagebox.showinfo(APP_TITLE, "请先选择一个动画。")
+            return
+        if not self.tool.ffmpeg_ok:
+            messagebox.showerror(
+                APP_TITLE,
+                "未找到 ffmpeg，无法导出 MOV。\n"
+                "请安装 ffmpeg，或在「设置」里指定 ffmpeg.exe。",
+            )
+            self.open_settings()
+            return
+        if self.playing:
+            self.pause_playback(update_preview=False)
+
+        anim = self.current_anim
+        out_dir = self._export_out_dir() / "视频"
+        fps = 24.0
+        if self.current_job is not None:
+            fps = self.current_job.frame_rate or 24.0
+        dialog = MovDialog(self, anim, out_dir, fps)
+        self.wait_window(dialog)
+        result = dialog.result
+        if not result:
+            return
+
+        target = int(result["target"])
+        out_path = out_dir / f"{anim.file_label}_{anim.sprite_id}_{target}px.mov"
+        if out_path.exists() and not messagebox.askyesno(
+            APP_TITLE, f"{out_path.name} 已存在，覆盖吗？"
+        ):
+            return
+        if not self._confirm_disk_space(out_dir, max(500, len(anim.frames) * 25), "导出 MOV"):
+            return
+
+        self.stop_event = threading.Event()
+        self.set_busy(True)
+        self.export_progress.configure(maximum=max(1, len(anim.frames)), value=0)
+        self.log(
+            f"开始导出 MOV：{anim.display_name} · {len(anim.frames)} 帧 · "
+            f"{result['fps']:.0f}fps · {target}px → {out_path}"
+        )
+        crop = playback_crop_for(anim, Path(self.cfg.get("cache_dir")))
+        self.worker = MovieWorker(
+            self, self.tool, anim, out_path, target, result["fps"], result["codec"],
+            False, result["use_filters"],
+            Path(self.cfg.get("cache_dir")) / "preview" / "stripped",
+            self.stop_event, crop=crop,
+            bits_per_mb=int(result.get("bits_per_mb", 3000)),
+        )
+        self.worker.start()
+
     def export_fla(self) -> None:
         if self.busy:
             return
@@ -2925,7 +3257,7 @@ class App(tk.Tk):
         state = "disabled" if busy else "normal"
         for widget in (self.btn_add_swf, self.btn_add_folder, self.btn_batch,
                        self.btn_clear, self.btn_export, self.btn_export_all,
-                       self.btn_export_selected, self.btn_fla):
+                       self.btn_export_selected, self.btn_mov, self.btn_fla):
             try:
                 widget.configure(state=state)
             except Exception:
@@ -3125,6 +3457,21 @@ class App(tk.Tk):
         elif kind == "playback_error":
             _, anim, message = event
             self._on_playback_error(anim, message)
+        elif kind == "movie_progress":
+            _, index, total, name = event
+            self.export_progress.configure(maximum=max(1, total), value=index)
+            self.status_var.set(f"渲染视频帧 {index}/{total}：{name}")
+        elif kind == "movie_done":
+            _, ok, out_path, msg = event
+            self.set_busy(False)
+            if ok:
+                self.status_var.set("MOV 导出完成")
+                self.log(f"MOV 已导出：{msg}")
+                if messagebox.askyesno(APP_TITLE, "MOV 导出完成，打开输出目录吗？"):
+                    self._open_path(Path(out_path).parent)
+            else:
+                self.status_var.set("MOV 导出失败")
+                self.log(f"MOV 导出失败：{msg}")
         elif kind == "export_progress":
             _, index, total, name = event
             self.export_progress.configure(maximum=max(1, total), value=index)
@@ -3171,6 +3518,106 @@ class App(tk.Tk):
 # 设置窗口
 # ---------------------------------------------------------------------------
 
+class MovDialog(tk.Toplevel):
+    """MOV 导出参数窗口。"""
+
+    CODECS = (
+        ("ProRes 4444（透明，推荐）", "prores4444"),
+        ("QuickTime RLE（透明，无损大文件）", "qtrle"),
+        ("H.264（不透明，体积小）", "h264"),
+    )
+    QUALITIES = (
+        ("小体积", 1500),
+        ("标准", 3000),
+        ("高画质", 6000),
+    )
+
+    def __init__(self, app, anim: SpriteAnimation, out_dir: Path, default_fps: float):
+        super().__init__(app)
+        self.app = app
+        self.anim = anim
+        self.out_dir = Path(out_dir)
+        self.result: dict | None = None
+        self.title("导出 MOV")
+        self.resizable(False, False)
+        self.transient(app)
+        self.grab_set()
+
+        self.size_var = tk.StringVar(value="1920")
+        self.fps_var = tk.StringVar(value=f"{default_fps:.0f}")
+        self.codec_var = tk.StringVar(value=self.CODECS[0][0])
+        self.quality_var = tk.StringVar(value=self.QUALITIES[1][0])
+        self.filters_var = tk.BooleanVar(value=False)
+
+        body = ttk.Frame(self, padding=12)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+
+        ttk.Label(body, text="输出目录：").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Label(body, text=str(self.out_dir), foreground="#555").grid(
+            row=0, column=1, columnspan=2, sticky="w"
+        )
+
+        ttk.Label(body, text="最长边：").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Combobox(
+            body, textvariable=self.size_var, width=12, state="readonly",
+            values=("1280", "1920", "2560", "3840"),
+        ).grid(row=1, column=1, sticky="w")
+
+        ttk.Label(body, text="帧率：").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Spinbox(
+            body, from_=1, to=60, width=8, textvariable=self.fps_var,
+        ).grid(row=2, column=1, sticky="w")
+        ttk.Label(body, text=f"（源 {default_fps:.0f}fps）", foreground="#666").grid(
+            row=2, column=2, sticky="w", padx=(6, 0)
+        )
+
+        ttk.Label(body, text="编码：").grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Combobox(
+            body, textvariable=self.codec_var, width=34, state="readonly",
+            values=[text for text, _ in self.CODECS],
+        ).grid(row=3, column=1, columnspan=2, sticky="w")
+
+        ttk.Label(body, text="ProRes 码率：").grid(row=4, column=0, sticky="w", pady=4)
+        ttk.Combobox(
+            body, textvariable=self.quality_var, width=20, state="readonly",
+            values=[text for text, _ in self.QUALITIES],
+        ).grid(row=4, column=1, sticky="w")
+
+        ttk.Checkbutton(
+            body, text="保留滤镜（慢，但保留发光/阴影）", variable=self.filters_var,
+        ).grid(row=5, column=1, columnspan=2, sticky="w", pady=(6, 0))
+
+        ttk.Label(
+            body, text="帧数 %d，时长约 %.1f 秒；所有帧使用同一舞台画布，不会抖。"
+            % (len(anim.frames), len(anim.frames) / max(1.0, default_fps)),
+            foreground="#666",
+        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        buttons = ttk.Frame(body)
+        buttons.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="开始导出", command=self._ok).pack(side="right", padx=6)
+
+    def _ok(self) -> None:
+        try:
+            target = int(self.size_var.get())
+            fps = max(1.0, min(60.0, float(self.fps_var.get())))
+        except Exception:
+            messagebox.showerror("导出 MOV", "帧率/尺寸无效。", parent=self)
+            return
+        codec_text = self.codec_var.get()
+        codec = dict(self.CODECS).get(codec_text, "prores4444")
+        self.result = {
+            "target": target,
+            "fps": fps,
+            "codec": codec,
+            "use_filters": bool(self.filters_var.get()),
+            "bits_per_mb": dict(self.QUALITIES).get(self.quality_var.get(), 3000),
+        }
+        self.destroy()
+
+
 class SettingsDialog(tk.Toplevel):
     def __init__(self, app: App):
         super().__init__(app)
@@ -3182,6 +3629,7 @@ class SettingsDialog(tk.Toplevel):
 
         self.ffdec_var = tk.StringVar(value=app.cfg.get("ffdec", "") or "")
         self.magick_var = tk.StringVar(value=app.cfg.get("magick", "") or "")
+        self.ffmpeg_var = tk.StringVar(value=app.cfg.get("ffmpeg", "") or "")
         self.output_var = tk.StringVar(value=app.out_dir_var.get())
         self.source_mode_var = tk.BooleanVar(value=bool(app.source_mode_var.get()))
         self.source_subdir_var = tk.StringVar(value=app.source_subdir_var.get())
@@ -3200,28 +3648,32 @@ class SettingsDialog(tk.Toplevel):
         ttk.Entry(body, textvariable=self.magick_var, width=62).grid(row=1, column=1, sticky="ew")
         ttk.Button(body, text="浏览", command=self._browse_magick).grid(row=1, column=2, padx=4)
 
+        ttk.Label(body, text="FFmpeg（MOV 用）：").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Entry(body, textvariable=self.ffmpeg_var, width=62).grid(row=2, column=1, sticky="ew")
+        ttk.Button(body, text="浏览", command=self._browse_ffmpeg).grid(row=2, column=2, padx=4)
+
         ttk.Checkbutton(
             body, text="默认输出到资源所在文件夹", variable=self.source_mode_var,
-        ).grid(row=2, column=1, sticky="w", pady=(6, 2))
+        ).grid(row=3, column=1, sticky="w", pady=(6, 2))
 
-        ttk.Label(body, text="子目录名：").grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Label(body, text="子目录名：").grid(row=4, column=0, sticky="w", pady=4)
         ttk.Entry(body, textvariable=self.source_subdir_var, width=16).grid(
-            row=3, column=1, sticky="w"
+            row=4, column=1, sticky="w"
         )
 
-        ttk.Label(body, text="自定义输出目录：").grid(row=4, column=0, sticky="w", pady=4)
-        ttk.Entry(body, textvariable=self.output_var, width=62).grid(row=4, column=1, sticky="ew")
-        ttk.Button(body, text="浏览", command=self._browse_output).grid(row=4, column=2, padx=4)
+        ttk.Label(body, text="自定义输出目录：").grid(row=5, column=0, sticky="w", pady=4)
+        ttk.Entry(body, textvariable=self.output_var, width=62).grid(row=5, column=1, sticky="ew")
+        ttk.Button(body, text="浏览", command=self._browse_output).grid(row=5, column=2, padx=4)
 
-        ttk.Label(body, text="默认最长边：").grid(row=5, column=0, sticky="w", pady=4)
+        ttk.Label(body, text="默认最长边：").grid(row=6, column=0, sticky="w", pady=4)
         ttk.Spinbox(body, from_=MIN_TARGET, to=MAX_TARGET, increment=128,
-                    textvariable=self.target_var, width=12).grid(row=5, column=1, sticky="w")
+                    textvariable=self.target_var, width=12).grid(row=6, column=1, sticky="w")
         ttk.Checkbutton(body, text="默认裁掉透明边", variable=self.trim_var).grid(
-            row=6, column=1, sticky="w", pady=4
+            row=7, column=1, sticky="w", pady=4
         )
 
         buttons = ttk.Frame(body)
-        buttons.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+        buttons.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(12, 0))
         ttk.Button(buttons, text="自动检测", command=self._auto_detect).pack(side="left")
         ttk.Button(buttons, text="测试", command=self._test).pack(side="left", padx=4)
         ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
@@ -3229,7 +3681,7 @@ class SettingsDialog(tk.Toplevel):
 
         self.result_var = tk.StringVar(value="")
         ttk.Label(body, textvariable=self.result_var, foreground="#666").grid(
-            row=8, column=0, columnspan=3, sticky="w", pady=(8, 0)
+            row=9, column=0, columnspan=3, sticky="w", pady=(8, 0)
         )
 
     def _browse_ffdec(self) -> None:
@@ -3248,6 +3700,14 @@ class SettingsDialog(tk.Toplevel):
         if path:
             self.magick_var.set(path)
 
+    def _browse_ffmpeg(self) -> None:
+        path = filedialog.askopenfilename(
+            title="选择 ffmpeg.exe",
+            filetypes=(("FFmpeg", "ffmpeg.exe"), ("可执行文件", "*.exe"), ("所有文件", "*.*")),
+        )
+        if path:
+            self.ffmpeg_var.set(path)
+
     def _browse_output(self) -> None:
         path = filedialog.askdirectory(title="选择默认输出目录")
         if path:
@@ -3256,15 +3716,23 @@ class SettingsDialog(tk.Toplevel):
     def _auto_detect(self) -> None:
         ffdec = detect_ffdec()
         magick = detect_magick()
+        ffmpeg = detect_ffmpeg()
         if ffdec:
             self.ffdec_var.set(ffdec)
         if magick:
             self.magick_var.set(magick)
-        self.result_var.set(f"检测到 FFDec：{ffdec or '未找到'}\nImageMagick：{magick or '未找到'}")
+        if ffmpeg:
+            self.ffmpeg_var.set(ffmpeg)
+        self.result_var.set(
+            f"检测到 FFDec：{ffdec or '未找到'}\n"
+            f"ImageMagick：{magick or '未找到'}\n"
+            f"FFmpeg：{ffmpeg or '未找到'}"
+        )
 
     def _test(self) -> None:
         ffdec = self.ffdec_var.get().strip()
         magick = self.magick_var.get().strip()
+        ffmpeg = self.ffmpeg_var.get().strip()
         messages = []
         if ffdec and Path(ffdec).is_file():
             code, out, err = Toolchain(self.app.cfg).run_capture([ffdec, "-help"], timeout=30)
@@ -3277,11 +3745,19 @@ class SettingsDialog(tk.Toplevel):
             messages.append((out.splitlines() or err.splitlines() or ["ImageMagick 无输出"])[0])
         else:
             messages.append("ImageMagick 路径无效")
+        if ffmpeg and Path(ffmpeg).is_file():
+            code, out, err = Toolchain(self.app.cfg).run_capture(
+                [ffmpeg, "-hide_banner", "-version"], timeout=20
+            )
+            messages.append((out.splitlines() or err.splitlines() or ["FFmpeg 无输出"])[0])
+        else:
+            messages.append("FFmpeg 路径无效")
         self.result_var.set("\n".join(messages))
 
     def _save(self) -> None:
         ffdec = self.ffdec_var.get().strip()
         magick = self.magick_var.get().strip()
+        ffmpeg = self.ffmpeg_var.get().strip()
         output = self.output_var.get().strip()
         source_subdir = self.source_subdir_var.get().strip() or "导出"
         try:
@@ -3297,12 +3773,16 @@ class SettingsDialog(tk.Toplevel):
         if magick and not Path(magick).is_file():
             messagebox.showerror("设置", "ImageMagick 路径无效。", parent=self)
             return
+        if ffmpeg and not Path(ffmpeg).is_file():
+            messagebox.showerror("设置", "FFmpeg 路径无效。", parent=self)
+            return
         if not output:
             messagebox.showerror("设置", "输出目录不能为空。", parent=self)
             return
 
         self.app.cfg.set("ffdec", ffdec)
         self.app.cfg.set("magick", magick)
+        self.app.cfg.set("ffmpeg", ffmpeg)
         self.app.cfg.set("output_dir", output)
         self.app.cfg.set("output_mode", "source" if self.source_mode_var.get() else "custom")
         self.app.cfg.set("source_subdir", source_subdir)
