@@ -917,6 +917,106 @@ def cache_dir_for(swf: Path, cache_root: Path) -> Path:
     return Path(cache_root) / f"{safe_name(swf.stem, 40)}_{digest}"
 
 
+# 动画类名 -> 中文显示名。FFDec 的类名通常是 D_fla.attack_58 这种形式，
+# 去掉前缀和末尾编号后按关键词映射。
+ANIMATION_CN_RULES: list[tuple[tuple[str, ...], str]] = [
+    (("magicstart",), "魔法起手"),
+    (("magicfocus",), "魔法蓄力"),
+    (("magicend",), "魔法结束"),
+    (("underattack",), "受击"),
+    (("beatdown",), "击倒"),
+    (("appear",), "出场"),
+    (("dead", "die", "death"), "死亡"),
+    (("miss",), "闪避"),
+    (("attack",), "攻击"),
+    (("bts",), "回到待机"),
+    (("stb", "standby", "stand"), "待机"),
+    (("spirit",), "待机（主）"),
+    (("timeline",), "时间轴"),
+    (("idle",), "待机"),
+    (("walk",), "行走"),
+    (("run",), "奔跑"),
+    (("jump",), "跳跃"),
+    (("turn",), "转身"),
+    (("hit",), "打击"),
+    (("defend",), "防御"),
+    (("skill",), "技能"),
+    (("charge",), "蓄力"),
+    (("cast",), "施法"),
+    (("shoot",), "射击"),
+    (("slash",), "斩击"),
+    (("injured",), "受伤"),
+    (("stun",), "眩晕"),
+    (("sleep",), "睡眠"),
+    (("angry",), "愤怒"),
+    (("happy",), "开心"),
+    (("sad",), "悲伤"),
+    (("victory", "win"), "胜利"),
+    (("defeat", "lose"), "失败"),
+    (("summon",), "召唤"),
+    (("transform",), "变身"),
+    (("revive",), "复活"),
+    (("heal",), "治疗"),
+    (("buff",), "增益"),
+    (("debuff",), "减益"),
+    (("show",), "展示"),
+    (("hide",), "隐藏"),
+    (("move",), "移动"),
+    (("start",), "开始"),
+    (("end",), "结束"),
+    (("loop",), "循环"),
+    (("special",), "特殊"),
+]
+
+ANIMATION_CN_ORDER: dict[str, int] = {
+    "待机（主）": 0,
+    "待机": 1,
+    "出场": 2,
+    "攻击": 3,
+    "受击": 4,
+    "击倒": 5,
+    "闪避": 6,
+    "魔法起手": 7,
+    "魔法蓄力": 8,
+    "魔法结束": 9,
+    "死亡": 10,
+    "回到待机": 11,
+    "时间轴": 12,
+    "行走": 13,
+    "奔跑": 14,
+    "跳跃": 15,
+    "转身": 16,
+    "打击": 17,
+    "防御": 18,
+    "技能": 19,
+    "蓄力": 20,
+    "施法": 21,
+    "射击": 22,
+    "斩击": 23,
+    "受伤": 24,
+    "眩晕": 25,
+    "睡眠": 26,
+}
+
+
+def cn_animation_name(label: str) -> str:
+    """把 D_fla.attack_58 之类的类名映射成「攻击」这样的中文名。"""
+    if not label:
+        return ""
+    base = label.split(".")[-1]
+    base = re.sub(r"_\d+$", "", base)
+    key = base.lower().replace("_", "")
+    for keywords, cn_name in ANIMATION_CN_RULES:
+        for keyword in keywords:
+            if key == keyword:
+                return cn_name
+    for keywords, cn_name in ANIMATION_CN_RULES:
+        for keyword in keywords:
+            if keyword in key:
+                return cn_name
+    return base
+
+
 @dataclass
 class SpriteAnimation:
     sprite_id: int
@@ -925,8 +1025,16 @@ class SpriteAnimation:
     frames: list[Path]
 
     @property
+    def cn_name(self) -> str:
+        if not self.label:
+            return ""
+        return cn_animation_name(self.label)
+
+    @property
     def display_name(self) -> str:
-        return self.label if self.label else f"#{self.sprite_id}"
+        if not self.label:
+            return f"#{self.sprite_id}"
+        return self.cn_name or self.label
 
     @property
     def file_label(self) -> str:
@@ -958,7 +1066,9 @@ class SpriteAnimation:
 
     @staticmethod
     def sort_key(anim: "SpriteAnimation"):
-        return (0 if anim.label else 1, anim.label.lower(), anim.sprite_id)
+        cn = anim.cn_name if anim.label else ""
+        order = ANIMATION_CN_ORDER.get(cn, 90 if anim.label else 100)
+        return (0 if anim.label else 1, order, cn.lower(), anim.sprite_id)
 
     @staticmethod
     def default_score(anim: "SpriteAnimation"):
@@ -1859,7 +1969,7 @@ class App(tk.Tk):
             height=10,
         )
         for key, text, width, anchor in (
-            ("label", "动画名（类名）", 180, "w"),
+            ("label", "动画（中文）", 190, "w"),
             ("id", "Sprite ID", 70, "center"),
             ("frames", "帧数", 50, "center"),
         ):
@@ -2157,7 +2267,12 @@ class App(tk.Tk):
         anims = list(self.current_job.animations)
         query = self.filter_var.get().strip().lower()
         if query:
-            anims = [a for a in anims if query in a.label.lower() or query in str(a.sprite_id)]
+            anims = [
+                a for a in anims
+                if query in a.label.lower()
+                or query in a.cn_name.lower()
+                or query in str(a.sprite_id)
+            ]
         if not self.show_unnamed_var.get():
             named = [a for a in anims if a.label]
             if named:
@@ -2299,8 +2414,11 @@ class App(tk.Tk):
             mode = "动画帧"
         else:
             mode = "快速预览"
+        raw = ""
+        if anim.label and anim.cn_name and anim.cn_name != anim.label:
+            raw = f"  ·  {anim.label}"
         self.frame_info_var.set(
-            f"{anim.display_name}  ·  #{anim.sprite_id}  ·  "
+            f"{anim.display_name}{raw}  ·  #{anim.sprite_id}  ·  "
             f"{index + 1}/{len(anim.frames)} 帧（#{stem}）  ·  {mode}"
         )
 
