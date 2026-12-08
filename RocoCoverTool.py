@@ -1921,8 +1921,11 @@ class PsdWorker(threading.Thread):
 
     def run(self) -> None:
         # Photoshop/Windows PowerShell 对 UTF-8 中文路径解析不稳，先在
-        # 纯英文临时目录合成 PSD，完成后再移动回中文输出目录。
-        staging = Path(tempfile.mkdtemp(prefix="roco_psd_"))
+        # 输出盘上的纯英文临时目录合成 PSD，完成后再移动回中文输出目录。
+        anchor = Path(self.out_psd.anchor or self.out_psd.parent)
+        tmp_base = anchor / "roco_psd_tmp"
+        tmp_base.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix="psd_", dir=str(tmp_base)))
         try:
             layers = analyze_frame_layers(self.frame_svg, self.label_map)
             if not layers:
@@ -1946,11 +1949,32 @@ class PsdWorker(threading.Thread):
                 self.app.post(("psd_done", False, self.out_psd, len(layers), "已取消"))
                 return
 
-            self.app.post(("log", f"图层渲染完成，调用 Photoshop 合成 {len(rendered)} 层…"))
+            self.app.post(("log", f"图层渲染完成，调用 Photoshop 逐层导入 {len(rendered)} 层（通常 1–5 分钟）…"))
             psd_tmp = staging / "layers.psd"
-            ok2, msg2 = assemble_layered_psd(
-                rendered, psd_tmp, dims[0], dims[1], staging
-            )
+
+            beat_stop = threading.Event()
+            started = time.time()
+
+            def heartbeat():
+                while not beat_stop.is_set():
+                    elapsed = int(time.time() - started)
+                    m, s2 = divmod(elapsed, 60)
+                    self.app.post((
+                        "psd_heartbeat",
+                        f"Photoshop 合成中 · 已用 {m} 分 {s2:02d} 秒 · {len(rendered)} 层",
+                    ))
+                    if beat_stop.wait(1.0):
+                        return
+
+            beat = threading.Thread(target=heartbeat, daemon=True)
+            beat.start()
+            try:
+                ok2, msg2 = assemble_layered_psd(
+                    rendered, psd_tmp, dims[0], dims[1], staging
+                )
+            finally:
+                beat_stop.set()
+                beat.join(timeout=2.0)
             if ok2:
                 try:
                     self.out_psd.parent.mkdir(parents=True, exist_ok=True)
@@ -1962,6 +1986,10 @@ class PsdWorker(threading.Thread):
                                    f"PSD 已生成但移动到输出目录失败：{exc}"))
                     return
                 shutil.rmtree(staging, ignore_errors=True)
+                try:
+                    tmp_base.rmdir()
+                except OSError:
+                    pass
                 self.app.post(("psd_done", True, self.out_psd, len(layers),
                                f"{dims[0]}×{dims[1]} / {len(layers)} 层"))
             else:
@@ -3857,6 +3885,8 @@ class App(tk.Tk):
             _, index, total, name = event
             self.export_progress.configure(maximum=max(1, total), value=index)
             self.status_var.set(f"渲染图层 {index}/{total}：{name}")
+        elif kind == "psd_heartbeat":
+            self.status_var.set(event[1])
         elif kind == "psd_done":
             _, ok, out_path, count, msg = event
             self.set_busy(False)
