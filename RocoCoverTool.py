@@ -51,7 +51,7 @@ from tkinter.scrolledtext import ScrolledText
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "1.3"
+APP_VERSION = "1.4"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 CACHE_DIR = BASE_DIR / "cache"
@@ -2559,7 +2559,7 @@ class PreviewView(tk.Canvas):
     CHECKER_DARK = "#2a2a2a"
     CHECKER_SIZE = 18
 
-    def __init__(self, master):
+    def __init__(self, master, on_zoom=None):
         super().__init__(master, bg="#242424", highlightthickness=0)
         self.photo: tk.PhotoImage | None = None
         self.onion_photo: tk.PhotoImage | None = None
@@ -2567,6 +2567,7 @@ class PreviewView(tk.Canvas):
         self.pan_x = 0.0
         self.pan_y = 0.0
         self.show_checker = True
+        self.on_zoom = on_zoom
         self._checker_key = None
         self._drag_start = None
         self._image_item = self.create_image(
@@ -2579,10 +2580,13 @@ class PreviewView(tk.Canvas):
             0, 0, anchor="center", fill="#9a9a9a",
             font=("Microsoft YaHei UI", 10), justify="center", width=420,
         )
-        self.bind("<Configure>", lambda _e: self._redraw())
+        self.bind("<Configure>", self._on_configure)
         self.bind("<ButtonPress-1>", self._start_pan)
         self.bind("<B1-Motion>", self._drag_pan)
         self.bind("<ButtonRelease-1>", self._end_pan)
+        self.bind("<ButtonPress-2>", self._start_pan)
+        self.bind("<B2-Motion>", self._drag_pan)
+        self.bind("<ButtonRelease-2>", self._end_pan)
         self.bind("<MouseWheel>", self._on_wheel)
         self.bind("<Double-Button-1>", lambda _e: self.reset_view())
 
@@ -2597,10 +2601,16 @@ class PreviewView(tk.Canvas):
             self._text_item, text=text, state="normal"
         )
         self._redraw()
+        self._notify_zoom()
         del old_photo, old_onion
 
     def set_photo(self, photo: tk.PhotoImage, reset: bool = False) -> None:
         old_photo = self.photo
+        old_size = (
+            (old_photo.width(), old_photo.height())
+            if old_photo is not None else None
+        )
+        new_size = (photo.width(), photo.height())
         self.photo = photo
         if reset:
             self.zoom = 1.0
@@ -2608,6 +2618,8 @@ class PreviewView(tk.Canvas):
             self.pan_y = 0.0
         self.itemconfigure(self._text_item, text="", state="hidden")
         self._redraw()
+        if reset or old_size != new_size:
+            self._notify_zoom()
         del old_photo
 
     def set_onion(self, photo: tk.PhotoImage | None) -> None:
@@ -2623,10 +2635,65 @@ class PreviewView(tk.Canvas):
         self._redraw()
 
     def reset_view(self) -> None:
+        self.fit_to_window()
+
+    def fit_to_window(self) -> None:
         self.zoom = 1.0
         self.pan_x = 0.0
         self.pan_y = 0.0
         self._redraw()
+        self._notify_zoom()
+
+    def actual_size(self) -> None:
+        if self.photo is None:
+            return
+        fit = self._fit_scale()
+        if fit <= 0:
+            return
+        self.zoom = max(0.2, min(8.0, 1.0 / fit))
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self._redraw()
+        self._notify_zoom()
+
+    def zoom_in(self) -> None:
+        self.zoom_at(1.25)
+
+    def zoom_out(self) -> None:
+        self.zoom_at(1 / 1.25)
+
+    def zoom_at(self, factor: float,
+                anchor_x: float | None = None,
+                anchor_y: float | None = None) -> None:
+        if self.photo is None:
+            return
+        fit = self._fit_scale()
+        old_scale = fit * self.zoom
+        new_zoom = max(0.2, min(8.0, self.zoom * factor))
+        if old_scale > 0 and anchor_x is not None and anchor_y is not None:
+            width = max(1, self.winfo_width())
+            height = max(1, self.winfo_height())
+            image_x = (anchor_x - width / 2 - self.pan_x) / old_scale
+            image_y = (anchor_y - height / 2 - self.pan_y) / old_scale
+            new_scale = fit * new_zoom
+            self.pan_x = anchor_x - width / 2 - image_x * new_scale
+            self.pan_y = anchor_y - height / 2 - image_y * new_scale
+        self.zoom = new_zoom
+        self._redraw()
+        self._notify_zoom()
+
+    def zoom_percent(self) -> int | None:
+        if self.photo is None:
+            return None
+        return max(1, int(round(self._fit_scale() * self.zoom * 100)))
+
+    def _notify_zoom(self) -> None:
+        if self.on_zoom is not None:
+            self.on_zoom(self.zoom_percent())
+
+    def _on_configure(self, _event=None) -> None:
+        self._redraw()
+        self._notify_zoom()
 
     def _fit_scale(self) -> float:
         if self.photo is None:
@@ -2713,20 +2780,8 @@ class PreviewView(tk.Canvas):
     def _on_wheel(self, event) -> str:
         if self.photo is None or not event.delta:
             return "break"
-        fit = self._fit_scale()
-        old_scale = fit * self.zoom
         factor = 1.2 if event.delta > 0 else 1 / 1.2
-        new_zoom = max(0.2, min(8.0, self.zoom * factor))
-        if old_scale > 0:
-            width = max(1, self.winfo_width())
-            height = max(1, self.winfo_height())
-            image_x = (event.x - width / 2 - self.pan_x) / old_scale
-            image_y = (event.y - height / 2 - self.pan_y) / old_scale
-            new_scale = fit * new_zoom
-            self.pan_x = event.x - width / 2 - image_x * new_scale
-            self.pan_y = event.y - height / 2 - image_y * new_scale
-        self.zoom = new_zoom
-        self._redraw()
+        self.zoom_at(factor, event.x, event.y)
         return "break"
 
 
@@ -2904,6 +2959,11 @@ class App(tk.Tk):
         self.bind("<Control-f>", lambda _e: self.add_folder())
         self.bind("<Left>", lambda _e: self._step_frame(-1))
         self.bind("<Right>", lambda _e: self._step_frame(1))
+        self.bind("<Control-plus>", lambda _e: self.preview_view.zoom_in())
+        self.bind("<Control-equal>", lambda _e: self.preview_view.zoom_in())
+        self.bind("<Control-minus>", lambda _e: self.preview_view.zoom_out())
+        self.bind("<Control-Key-0>", lambda _e: self.preview_view.fit_to_window())
+        self.bind("<Control-Key-1>", lambda _e: self.preview_view.actual_size())
 
     def _set_sashes(self, paned) -> None:
         try:
@@ -3107,8 +3167,34 @@ class App(tk.Tk):
         preview_box = tk.Frame(frame, bg="#242424", height=480)
         preview_box.grid(row=0, column=0, sticky="nsew")
         preview_box.grid_propagate(False)
-        self.preview_view = PreviewView(preview_box)
+        self.zoom_text_var = tk.StringVar(value="—")
+        self.preview_view = PreviewView(preview_box, on_zoom=self._on_preview_zoom)
         self.preview_view.pack(fill="both", expand=True)
+
+        zoom_bar = tk.Frame(preview_box, bg="#1d1d1d", bd=0)
+        zoom_bar.place(relx=0.995, rely=0.01, anchor="ne")
+
+        def zoom_button(text: str, command, width: int = 2) -> tk.Button:
+            button = tk.Button(
+                zoom_bar, text=text, command=command, width=width,
+                bg="#333333", fg="#e8e8e8", activebackground="#4a4a4a",
+                activeforeground="#ffffff", relief="flat", bd=0,
+                font=("Microsoft YaHei UI", 9), padx=4, pady=1,
+                cursor="hand2", takefocus=0,
+            )
+            button.pack(side="left", padx=(0, 1))
+            return button
+
+        zoom_button("−", self.preview_view.zoom_out)
+        tk.Label(
+            zoom_bar, textvariable=self.zoom_text_var, width=6,
+            bg="#1d1d1d", fg="#dddddd",
+            font=("Microsoft YaHei UI", 9),
+        ).pack(side="left", padx=2)
+        zoom_button("＋", self.preview_view.zoom_in)
+        zoom_button("适应", self.preview_view.fit_to_window, 4)
+        zoom_button("1:1", self.preview_view.actual_size, 3)
+
         self.preview_view.set_message("选择一个 SWF，双击队列行加载动画")
 
         self.frame_info_var = tk.StringVar(value="—")
@@ -4374,6 +4460,12 @@ class App(tk.Tk):
             self.log("已关闭保留原始画布，恢复裁掉透明边")
         self._update_estimate()
 
+    def _on_preview_zoom(self, percent: int | None) -> None:
+        try:
+            self.zoom_text_var.set("—" if percent is None else f"{percent}%")
+        except Exception:
+            pass
+
     def _on_checker(self) -> None:
         self.preview_view.set_checker(bool(self.checker_var.get()))
 
@@ -5069,7 +5161,8 @@ class App(tk.Tk):
             "   动画帧就绪后点「帧总览」可看缩略图网格，单击跳帧。\n"
             "   勾选「仅区段」可只循环/导出起止帧；点「☆ 收藏」收集候选帧。\n"
             "   需要确认发光/阴影时点「精确预览（慢）」。\n"
-            "5. 预览区支持棋盘格、滚轮缩放、拖拽平移和洋葱皮。\n"
+            "5. 预览区支持棋盘格、滚轮缩放、拖拽平移和洋葱皮；\n"
+            "   右上角有 −/＋/适应/1:1，Ctrl+加号/减号也可缩放。\n"
             "6. 队列下方的「批量素材包」可批量导出代表帧和 manifest.json。\n"
             "7. 需要工程文件时点「导出 FLA」，用 Animate 打开。\n\n"
             "输出目录默认为资源所在目录下的「导出」，按宠物自动分文件夹。",
