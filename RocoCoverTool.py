@@ -51,7 +51,7 @@ from tkinter.scrolledtext import ScrolledText
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.4.3"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 CACHE_DIR = BASE_DIR / "cache"
@@ -1794,14 +1794,17 @@ class PreviewManager:
         self.thread.start()
 
     def request(self, svg: Path, token: str, max_px: int = 480,
-                use_filters: bool = False) -> None:
+                use_filters: bool = False,
+                crop: tuple[int, int, int, int] | None = None) -> None:
         while True:
             try:
                 self.q.get_nowait()
             except queue.Empty:
                 break
         try:
-            self.q.put_nowait((Path(svg), token, max_px, bool(use_filters)))
+            self.q.put_nowait((
+                Path(svg), token, max_px, bool(use_filters), crop
+            ))
         except queue.Full:
             pass
 
@@ -1813,25 +1816,52 @@ class PreviewManager:
                 return
             if item is None:
                 return
-            svg, token, max_px, use_filters = item
+            svg, token, max_px, use_filters, crop = item
             try:
                 stat = svg.stat()
                 render_svg = svg
                 if not use_filters:
                     render_svg = make_stripped_svg(svg, self.dir / "stripped")
                 stat = render_svg.stat()
+                crop_key = (
+                    ",".join(str(v) for v in crop) if crop else "full"
+                )
                 key = hashlib.md5(
-                    f"v3|{render_svg}|{stat.st_mtime_ns}|{stat.st_size}|{max_px}|{use_filters}".encode("utf-8")
+                    f"v3|{render_svg}|{stat.st_mtime_ns}|{stat.st_size}|"
+                    f"{max_px}|{use_filters}|{crop_key}".encode("utf-8")
                 ).hexdigest()
                 out = self.dir / f"{key}.png"
                 if not out.exists() or out.stat().st_mtime_ns < stat.st_mtime_ns:
-                    ok, msg = self.tool.render_preview(render_svg, out, max_px)
+                    if crop:
+                        bx, by, bw, bh = crop
+                        scale = max_px / max(1, max(bw, bh))
+                        out_w = max(1, int(round(bw * scale)))
+                        out_h = max(1, int(round(bh * scale)))
+                        crop_x = max(0, int(round(bx * scale)))
+                        crop_y = max(0, int(round(by * scale)))
+                        ok, msg = self.tool.render_playback_frame(
+                            render_svg, out, scale * 100.0,
+                            out_w, out_h, crop_x, crop_y,
+                        )
+                        native = (bw, bh)
+                    else:
+                        ok, msg = self.tool.render_preview(
+                            render_svg, out, max_px
+                        )
+                        try:
+                            native = self.tool.native_size(render_svg, trim=True)
+                        except Exception:
+                            native = (0, 0)
                     if not ok:
                         raise RuntimeError(msg)
-                try:
-                    native = self.tool.native_size(render_svg, trim=True)
-                except Exception:
-                    native = (0, 0)
+                else:
+                    if crop:
+                        native = (crop[2], crop[3])
+                    else:
+                        try:
+                            native = self.tool.native_size(render_svg, trim=True)
+                        except Exception:
+                            native = (0, 0)
                 self.app.post(("preview", token, str(out), native, ""))
             except Exception as exc:
                 self.app.post(("preview", token, "", (0, 0), str(exc)))
@@ -2583,6 +2613,8 @@ class PreviewView(tk.Canvas):
         self.onion_photo: tk.PhotoImage | None = None
         self.photo_path: Path | None = None
         self.onion_path: Path | None = None
+        self.native_w = 0
+        self.native_h = 0
         self.fast_scale = False
         self._display_photo: tk.PhotoImage | None = None
         self._display_onion: tk.PhotoImage | None = None
@@ -2629,6 +2661,8 @@ class PreviewView(tk.Canvas):
         self.onion_photo = None
         self.photo_path = None
         self.onion_path = None
+        self.native_w = 0
+        self.native_h = 0
         self._display_photo = None
         self._display_onion = None
         self.itemconfigure(self._image_item, image="", state="hidden")
@@ -2642,7 +2676,8 @@ class PreviewView(tk.Canvas):
 
     def set_photo(self, photo: tk.PhotoImage, reset: bool = False,
                   source_path: Path | None = None,
-                  fast: bool = False) -> None:
+                  fast: bool = False,
+                  keep_native: bool = False) -> None:
         old_photo = self.photo
         old_display = self._display_photo
         old_size = (
@@ -2652,6 +2687,9 @@ class PreviewView(tk.Canvas):
         new_size = (photo.width(), photo.height())
         self.photo = photo
         self.photo_path = Path(source_path) if source_path else None
+        if not keep_native or self.native_w <= 0 or self.native_h <= 0:
+            self.native_w = photo.width()
+            self.native_h = photo.height()
         self.fast_scale = bool(fast)
         if reset:
             self.zoom = 1.0
@@ -2662,6 +2700,14 @@ class PreviewView(tk.Canvas):
         if reset or old_size != new_size:
             self._notify_zoom()
         del old_photo, old_display
+
+    def set_photo_keep_view(self, photo: tk.PhotoImage,
+                            source_path: Path | None = None) -> None:
+        """替换成高清源，但保持当前显示尺寸、缩放和位置不变。"""
+        self.set_photo(
+            photo, reset=False, source_path=source_path,
+            fast=False, keep_native=True,
+        )
 
     def set_onion(self, photo: tk.PhotoImage | None,
                   source_path: Path | None = None,
@@ -2730,7 +2776,7 @@ class PreviewView(tk.Canvas):
             return
         self._notify_zoom_start()
         fit = self._fit_scale()
-        iw = max(1, self.photo.width())
+        iw = max(1, self.native_w or self.photo.width())
         old_scale = (
             self._display_photo.width() / iw
             if self._display_photo is not None else fit * self.zoom
@@ -2765,7 +2811,8 @@ class PreviewView(tk.Canvas):
             return max(
                 1,
                 int(round(
-                    self._display_photo.width() / max(1, self.photo.width()) * 100
+                    self._display_photo.width()
+                    / max(1, self.native_w or self.photo.width()) * 100
                 )),
             )
         return max(1, int(round(self._fit_scale() * self.zoom * 100)))
@@ -2787,8 +2834,8 @@ class PreviewView(tk.Canvas):
             return 1.0
         available_w = max(40, self.winfo_width() - 8)
         available_h = max(40, self.winfo_height() - 8)
-        iw = max(1, self.photo.width())
-        ih = max(1, self.photo.height())
+        iw = max(1, self.native_w or self.photo.width())
+        ih = max(1, self.native_h or self.photo.height())
         return min(1.0, available_w / iw, available_h / ih)
 
     def _tk_scale(self, photo: tk.PhotoImage, target_w: int,
@@ -2901,7 +2948,8 @@ class PreviewView(tk.Canvas):
         self._draw_checker(self.show_checker)
         fit = self._fit_scale()
         scale = fit * self.zoom
-        iw, ih = self.photo.width(), self.photo.height()
+        iw = max(1, self.native_w or self.photo.width())
+        ih = max(1, self.native_h or self.photo.height())
         target_w = max(1, int(round(iw * scale)))
         target_h = max(1, int(round(ih * scale)))
         old_display = self._display_photo
@@ -3025,6 +3073,9 @@ class App(tk.Tk):
 
         self.preview_token = 0
         self.preview_exact_seq = -1
+        self.hd_seq = 0
+        self.hd_after = None
+        self.hd_key = None
         self._preview_after = None
         self.play_frames: list[tk.PhotoImage] = []
         self.play_ready = False
@@ -3058,6 +3109,10 @@ class App(tk.Tk):
         self._on_size_changed()
         self.preview_manager = PreviewManager(self, self.tool, Path(self.cfg.get("cache_dir")))
         self.exact_manager = PreviewManager(self, self.tool, Path(self.cfg.get("cache_dir")))
+        self.hd_manager = PreviewManager(self, self.tool, Path(self.cfg.get("cache_dir")))
+        self.hd_seq = 0
+        self.hd_after = None
+        self.hd_key = None
 
         self.filter_var.trace_add("write", lambda *_: self.refresh_animations())
         self.size_var.trace_add("write", lambda *_: self._on_size_changed())
@@ -3784,6 +3839,7 @@ class App(tk.Tk):
         self.pause_playback(update_preview=False)
         self._cancel_playback_build()
         self._close_frame_overview()
+        self._cancel_hd_preview()
         self.play_frames = []
         self.play_paths = []
         self.play_ready = False
@@ -3858,6 +3914,7 @@ class App(tk.Tk):
         index = max(0, min(len(self.current_anim.frames) - 1, int(index)))
         self.current_frame_index = index
         if preview:
+            self._cancel_hd_preview()
             self.preview_token += 1
             self.preview_exact_seq = -1
         self._syncing_frame = True
@@ -4023,12 +4080,68 @@ class App(tk.Tk):
         self.preview_manager.request(svg, token, 460, use_filters=False)
         self.status_var.set("预览渲染中…")
 
+    def _cancel_hd_preview(self) -> None:
+        if self.hd_after is not None:
+            try:
+                self.after_cancel(self.hd_after)
+            except Exception:
+                pass
+            self.hd_after = None
+        self.hd_seq += 1
+        self.hd_key = None
+
+    def _schedule_hd_preview(self) -> None:
+        if self.playing:
+            return
+        if self.hd_after is not None:
+            try:
+                self.after_cancel(self.hd_after)
+            except Exception:
+                pass
+        self.hd_after = self.after(250, self._request_hd_preview)
+
+    def _request_hd_preview(self) -> None:
+        self.hd_after = None
+        if (self.playing or self.current_anim is None
+                or not self.current_anim.frames
+                or self.preview_exact_seq == self.preview_token
+                or not hasattr(self, "hd_manager")):
+            return
+        pv = self.preview_view
+        if pv.photo is None or pv._display_photo is None:
+            return
+        target_max = max(pv._display_photo.width(), pv._display_photo.height())
+        source_max = max(pv.photo.width(), pv.photo.height())
+        if target_max <= source_max * 1.08:
+            return
+        crop = playback_crop_for(
+            self.current_anim, Path(self.cfg.get("cache_dir"))
+        )
+        if crop is None:
+            return
+        hd_px = min(target_max, 2560)
+        key = (
+            str(self.current_anim.path), self.current_frame_index,
+            hd_px, crop,
+        )
+        if key == self.hd_key:
+            return
+        self.hd_key = key
+        self.hd_seq += 1
+        token = f"hd:{self.hd_seq}"
+        self.status_var.set("高清预览渲染中…")
+        self.hd_manager.request(
+            self.current_anim.frames[self.current_frame_index],
+            token, hd_px, use_filters=False, crop=crop,
+        )
+
     def exact_preview(self) -> None:
         """单独渲染一帧带滤镜的精确预览，不阻塞快速预览。"""
         if self.current_anim is None or not self.current_anim.frames:
             return
         if self.playing:
             self.pause_playback(update_preview=False)
+        self._cancel_hd_preview()
         self.onion_token += 1
         self.onion_photo = None
         self.preview_view.set_onion(None)
@@ -4038,6 +4151,28 @@ class App(tk.Tk):
         self.status_var.set("精确预览渲染中（较慢）…")
 
     def _on_preview_ready(self, token: str, path: str, native: tuple[int, int], error: str) -> None:
+        if token.startswith("hd:"):
+            try:
+                hd_seq = int(token.split(":", 1)[1])
+            except Exception:
+                return
+            if hd_seq != self.hd_seq or self.playing:
+                return
+            if error or not path:
+                self.log(f"高清预览失败：{error}")
+                self.status_var.set("高清预览失败，继续使用快速预览")
+                return
+            try:
+                image = tk.PhotoImage(file=path)
+            except Exception as exc:
+                self.log(f"高清预览加载失败：{exc}")
+                return
+            self.preview_photo = image
+            self.preview_view.set_photo_keep_view(
+                image, source_path=Path(path)
+            )
+            self.status_var.set("高清预览完成")
+            return
         try:
             seq_text, kind = token.split(":", 1)
             seq = int(seq_text)
@@ -4074,6 +4209,7 @@ class App(tk.Tk):
         self.preview_view.set_photo(
             image, source_path=Path(path), fast=False
         )
+        self._schedule_hd_preview()
         self.current_native = native
         if kind == "exact":
             self.preview_exact_seq = seq
@@ -4217,6 +4353,8 @@ class App(tk.Tk):
         self.preview_view.set_photo(
             image, source_path=source, fast=self.playing
         )
+        if not self.playing:
+            self._schedule_hd_preview()
 
     def toggle_play(self) -> None:
         if self.current_anim is None:
@@ -4233,6 +4371,7 @@ class App(tk.Tk):
     def start_playback(self) -> None:
         if not self.play_frames:
             return
+        self._cancel_hd_preview()
         if (abs(self.preview_view.zoom - 1.0) > 0.01
                 or abs(self.preview_view.pan_x) > 0.5
                 or abs(self.preview_view.pan_y) > 0.5):
@@ -4321,6 +4460,7 @@ class App(tk.Tk):
         self.pause_playback(update_preview=False)
         self._cancel_playback_build()
         self._close_frame_overview()
+        self._cancel_hd_preview()
         self.play_frames = []
         self.play_paths = []
         self.play_ready = False
@@ -4672,6 +4812,8 @@ class App(tk.Tk):
             self.zoom_text_var.set("—" if percent is None else f"{percent}%")
         except Exception:
             pass
+        if percent is not None:
+            self._schedule_hd_preview()
 
     def _on_preview_zoom_start(self) -> None:
         if self.playing:
@@ -5412,7 +5554,8 @@ class App(tk.Tk):
             "   勾选「仅区段」可只循环/导出起止帧；点「☆ 收藏」收集候选帧。\n"
             "   需要确认发光/阴影时点「精确预览（慢）」。\n"
             "5. 预览区支持棋盘格、滚轮缩放、拖拽平移和洋葱皮；\n"
-            "   右上角有 −/＋/适应/1:1，Ctrl+加号/减号也可缩放。\n"
+            "   右上角有 −/＋/适应/1:1，Ctrl+加号/减号也可缩放，\n"
+            "   放大稍停会自动从 SVG 重新渲染高清预览。\n"
             "6. 队列下方的「批量素材包」可批量导出代表帧和 manifest.json。\n"
             "7. 需要工程文件时点「导出 FLA」，用 Animate 打开。\n\n"
             "输出目录默认为资源所在目录下的「导出」，按宠物自动分文件夹。",
