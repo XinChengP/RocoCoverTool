@@ -51,7 +51,7 @@ from tkinter.scrolledtext import ScrolledText
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "1.4"
+APP_VERSION = "1.4.1"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 CACHE_DIR = BASE_DIR / "cache"
@@ -2570,6 +2570,7 @@ class PreviewView(tk.Canvas):
         self.on_zoom = on_zoom
         self._checker_key = None
         self._drag_start = None
+        self._pointer = None
         self._image_item = self.create_image(
             0, 0, anchor="nw", state="hidden"
         )
@@ -2587,6 +2588,8 @@ class PreviewView(tk.Canvas):
         self.bind("<ButtonPress-2>", self._start_pan)
         self.bind("<B2-Motion>", self._drag_pan)
         self.bind("<ButtonRelease-2>", self._end_pan)
+        self.bind("<Motion>", self._track_pointer)
+        self.bind("<Enter>", self._track_pointer)
         self.bind("<MouseWheel>", self._on_wheel)
         self.bind("<Double-Button-1>", lambda _e: self.reset_view())
 
@@ -2657,10 +2660,24 @@ class PreviewView(tk.Canvas):
         self._notify_zoom()
 
     def zoom_in(self) -> None:
-        self.zoom_at(1.25)
+        x, y = self._zoom_anchor()
+        self.zoom_at(1.25, x, y)
 
     def zoom_out(self) -> None:
-        self.zoom_at(1 / 1.25)
+        x, y = self._zoom_anchor()
+        self.zoom_at(1 / 1.25, x, y)
+
+    def _track_pointer(self, event) -> None:
+        self._pointer = (event.x, event.y)
+
+    def _zoom_anchor(self) -> tuple[float, float]:
+        width = max(1, self.winfo_width())
+        height = max(1, self.winfo_height())
+        if self._pointer is not None:
+            x, y = self._pointer
+            if 0 <= x <= width and 0 <= y <= height:
+                return float(x), float(y)
+        return width / 2, height / 2
 
     def zoom_at(self, factor: float,
                 anchor_x: float | None = None,
@@ -2780,8 +2797,13 @@ class PreviewView(tk.Canvas):
     def _on_wheel(self, event) -> str:
         if self.photo is None or not event.delta:
             return "break"
+        # 用根坐标换算画布内坐标，避免不同 Tk/Windows 版本下
+        # MouseWheel 事件的 x/y 参照不一致。
+        x = self.winfo_pointerx() - self.winfo_rootx()
+        y = self.winfo_pointery() - self.winfo_rooty()
+        self._pointer = (x, y)
         factor = 1.2 if event.delta > 0 else 1 / 1.2
-        self.zoom_at(factor, event.x, event.y)
+        self.zoom_at(factor, x, y)
         return "break"
 
 
