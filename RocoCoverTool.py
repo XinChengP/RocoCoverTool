@@ -52,7 +52,7 @@ from tkinter.scrolledtext import ScrolledText
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "1.5"
+APP_VERSION = "1.5.1"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 CACHE_DIR = BASE_DIR / "cache"
@@ -3029,7 +3029,7 @@ class App(tk.Tk):
         if str(self.cfg.get("target_size")) not in ("2048", "4096", "6000", "8192"):
             self.size_var.set("自定义")
         self.trim_var = tk.BooleanVar(value=bool(self.cfg.get("trim", True)))
-        self.layered_mode_var = tk.BooleanVar(value=False)
+        self.layered_mode_var = tk.BooleanVar(value=True)
         self.export_filters_var = tk.BooleanVar(value=True)
         self.frame_var = tk.IntVar(value=1)
         self.frame_scale_var = tk.DoubleVar(value=1)
@@ -3037,6 +3037,7 @@ class App(tk.Tk):
 
         self.preview_token = 0
         self.preview_exact_seq = -1
+        self.preview_uses_playback = False
         self.hd_seq = 0
         self.hd_after = None
         self.hd_key = None
@@ -3195,20 +3196,24 @@ class App(tk.Tk):
         self._update_output_hint()
 
     def _update_output_hint(self) -> None:
+        extra = Path("原始画布") if self.layered_mode_var.get() else Path()
         if self.source_mode_var.get():
             sub = self._source_subdir()
             if self.current_job is not None:
                 self.output_hint_var.set(
-                    f"输出位置：{self.current_job.path.parent / sub}"
+                    f"输出位置：{self.current_job.path.parent / sub / extra}"
                 )
             else:
+                suffix = f"/{extra}" if extra.parts else ""
                 self.output_hint_var.set(
-                    f"输出位置：资源所在目录/{sub}（选择 SWF 后确定）"
+                    f"输出位置：资源所在目录/{sub}{suffix}（选择 SWF 后确定）"
                 )
         else:
             path = Path(self.out_dir_var.get() or EXPORT_DIR)
             if self.current_job is not None:
                 path = path / self._pet_folder_name()
+            if extra.parts:
+                path = path / extra
             self.output_hint_var.set(f"输出位置：{path}")
 
     def _build_menu(self) -> None:
@@ -3555,6 +3560,10 @@ class App(tk.Tk):
         self.export_progress = ttk.Progressbar(frame, mode="determinate", maximum=1, value=0)
         self.export_progress.grid(row=7, column=0, sticky="ew", pady=(6, 0))
 
+        if self.layered_mode_var.get():
+            self.trim_var.set(False)
+            self.trim_check.configure(state="disabled")
+
     def _build_log_pane(self) -> None:
         frame = ttk.LabelFrame(self, text="运行日志", padding=4)
         frame.grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 4))
@@ -3817,6 +3826,7 @@ class App(tk.Tk):
             pass
         self.current_anim = anim
         self.current_frame_index = 0
+        self.preview_uses_playback = False
         self._update_favorite_button()
         self.preview_token += 1
         self.preview_exact_seq = -1
@@ -4060,13 +4070,12 @@ class App(tk.Tk):
                 self.after_cancel(self.hd_after)
             except Exception:
                 pass
-        self.hd_after = self.after(250, self._request_hd_preview)
+        self.hd_after = self.after(90, self._request_hd_preview)
 
     def _request_hd_preview(self) -> None:
         self.hd_after = None
         if (self.playing or self.current_anim is None
                 or not self.current_anim.frames
-                or self.preview_exact_seq == self.preview_token
                 or not hasattr(self, "hd_manager")):
             return
         pv = self.preview_view
@@ -4077,15 +4086,18 @@ class App(tk.Tk):
         source_max = max(pv.photo.width(), pv.photo.height())
         if target_max <= source_max * 1.08:
             return
-        crop = playback_crop_for(
-            self.current_anim, Path(self.cfg.get("cache_dir"))
-        )
-        if crop is None:
-            return
-        hd_px = min(target_max, 2560)
+        crop = None
+        if self.preview_uses_playback:
+            crop = playback_crop_for(
+                self.current_anim, Path(self.cfg.get("cache_dir"))
+            )
+            if crop is None:
+                return
+        exact = self.preview_exact_seq == self.preview_token
+        hd_px = min(target_max, 1280 if exact else 3200)
         key = (
             str(self.current_anim.path), self.current_frame_index,
-            hd_px, crop,
+            hd_px, crop, exact,
         )
         if key == self.hd_key:
             return
@@ -4095,7 +4107,7 @@ class App(tk.Tk):
         self.status_var.set("高清预览渲染中…")
         self.hd_manager.request(
             self.current_anim.frames[self.current_frame_index],
-            token, hd_px, use_filters=False, crop=crop,
+            token, hd_px, use_filters=exact, crop=crop,
         )
 
     def exact_preview(self) -> None:
@@ -4169,6 +4181,7 @@ class App(tk.Tk):
             self.status_var.set("预览失败")
             return
         self.preview_photo = image
+        self.preview_uses_playback = False
         self.preview_view.set_photo(
             image, source_path=Path(path), fast=False
         )
@@ -4309,6 +4322,7 @@ class App(tk.Tk):
             return
         image = self.play_frames[index]
         self.preview_photo = image
+        self.preview_uses_playback = True
         source = (
             Path(self.play_paths[index])
             if index < len(self.play_paths) else None
@@ -4763,6 +4777,7 @@ class App(tk.Tk):
             self.trim_check.configure(state="normal")
             self.trim_var.set(True)
             self.log("已关闭保留原始画布，恢复裁掉透明边")
+        self._update_output_hint()
         self._update_estimate()
 
     def _on_preview_zoom(self, percent: int | None) -> None:
@@ -5475,7 +5490,8 @@ class App(tk.Tk):
             "   放大稍停会自动从 SVG 重新渲染高清预览。\n"
             "6. 队列下方的「批量素材包」可批量导出代表帧和 manifest.json。\n"
             "7. 需要工程文件时点「导出 FLA」，用 Animate 打开。\n\n"
-            "输出目录默认为资源所在目录下的「导出」，按宠物自动分文件夹。",
+            "默认保留原始画布，输出到资源目录下的「导出/原始画布」，"
+            "按宠物自动分文件夹。",
         )
 
     def show_about(self) -> None:
