@@ -51,7 +51,7 @@ from tkinter.scrolledtext import ScrolledText
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "1.1"
+APP_VERSION = "1.2"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 CACHE_DIR = BASE_DIR / "cache"
@@ -1289,6 +1289,24 @@ class Toolchain:
             box = (0.0, 0.0, float(cw), float(ch))
         return self.render_box(svg, out_png, box, max_px)
 
+    def make_onion_png(self, src: Path, out_png: Path,
+                       opacity: float = 0.35) -> tuple[bool, str]:
+        """把播放帧做成半透明蓝色残影，用于洋葱皮对比。"""
+        if not self.magick_ok:
+            return False, "未配置 ImageMagick（magick.exe）"
+        out_png = Path(out_png)
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            self.magick, "-background", "none", str(src),
+            "-channel", "A", "-evaluate", "multiply", f"{opacity:.3f}", "+channel",
+            "-fill", "#6fb7ff", "-colorize", "22%",
+            "-depth", "8", str(out_png),
+        ]
+        code, out, err = self.run_capture(cmd, timeout=60)
+        if code != 0 or not out_png.is_file() or out_png.stat().st_size == 0:
+            return False, (err or out or "洋葱皮渲染失败").splitlines()[0][:300]
+        return True, "OK"
+
     def trim_bbox(self, svg: Path, work_px: int = 200) -> tuple[int, int, int, int] | None:
         """在低分辨率下取得画面内容包围盒（返回 宽,高,x,y，单位是渲染像素）。"""
         if not self.magick_ok:
@@ -1850,7 +1868,8 @@ class MovieWorker(threading.Thread):
                  target: int, fps: float, codec: str, trim: bool,
                  use_filters: bool, strip_dir: Path, stop_event: threading.Event,
                  crop: tuple[int, int, int, int] | None = None,
-                 bits_per_mb: int = 4000):
+                 bits_per_mb: int = 4000,
+                 start_index: int = 0, end_index: int | None = None):
         super().__init__(daemon=True)
         self.app = app
         self.tool = tool
@@ -1865,9 +1884,18 @@ class MovieWorker(threading.Thread):
         self.stop_event = stop_event
         self.crop = crop
         self.bits_per_mb = bits_per_mb
+        self.start_index = max(0, int(start_index))
+        self.end_index = end_index
 
     def run(self) -> None:
-        total = len(self.anim.frames)
+        frames_all = self.anim.frames
+        if not frames_all:
+            self.app.post(("movie_done", False, self.out_mov, "没有可用帧"))
+            return
+        end = len(frames_all) if self.end_index is None else int(self.end_index)
+        end = max(self.start_index + 1, min(len(frames_all), end + 1))
+        frames = frames_all[self.start_index:end]
+        total = len(frames)
         if total == 0:
             self.app.post(("movie_done", False, self.out_mov, "没有可用帧"))
             return
@@ -1881,7 +1909,7 @@ class MovieWorker(threading.Thread):
         try:
             self.app.post(("log", f"开始导出 MOV：{self.anim.display_name}，{total} 帧 @ {self.fps:.0f}fps"))
             prepared: list[Path] = []
-            for frame in self.anim.frames:
+            for frame in frames:
                 if self.stop_event.is_set():
                     self.app.post(("movie_done", False, self.out_mov, "已取消"))
                     return
@@ -1940,7 +1968,7 @@ class MovieWorker(threading.Thread):
                     dims_by_index[index] = dims
                     done += 1
                     self.app.post(("movie_progress", done, total,
-                                   Path(self.anim.frames[index]).name))
+                                   Path(frames[index]).name))
 
             rendered = [staging / f"f{index:05d}.png" for index in range(total)]
             if not all(p.is_file() for p in rendered):
@@ -2338,6 +2366,184 @@ class PlaybackWorker(threading.Thread):
             self.app.post(("playback_error", self.anim, str(exc)))
 
 
+class PreviewView(tk.Canvas):
+    """预览画布：棋盘格透明背景、滚轮缩放、拖拽平移、洋葱皮叠层。"""
+
+    CHECKER_LIGHT = "#353535"
+    CHECKER_DARK = "#2a2a2a"
+    CHECKER_SIZE = 18
+
+    def __init__(self, master):
+        super().__init__(master, bg="#242424", highlightthickness=0)
+        self.photo: tk.PhotoImage | None = None
+        self.onion_photo: tk.PhotoImage | None = None
+        self.zoom = 1.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.show_checker = True
+        self._checker_key = None
+        self._drag_start = None
+        self._image_item = self.create_image(
+            0, 0, anchor="nw", state="hidden"
+        )
+        self._onion_item = self.create_image(
+            0, 0, anchor="nw", state="hidden"
+        )
+        self._text_item = self.create_text(
+            0, 0, anchor="center", fill="#9a9a9a",
+            font=("Microsoft YaHei UI", 10), justify="center", width=420,
+        )
+        self.bind("<Configure>", lambda _e: self._redraw())
+        self.bind("<ButtonPress-1>", self._start_pan)
+        self.bind("<B1-Motion>", self._drag_pan)
+        self.bind("<ButtonRelease-1>", self._end_pan)
+        self.bind("<MouseWheel>", self._on_wheel)
+        self.bind("<Double-Button-1>", lambda _e: self.reset_view())
+
+    def set_message(self, text: str) -> None:
+        old_photo = self.photo
+        old_onion = self.onion_photo
+        self.photo = None
+        self.onion_photo = None
+        self.itemconfigure(self._image_item, image="", state="hidden")
+        self.itemconfigure(self._onion_item, image="", state="hidden")
+        self.itemconfigure(
+            self._text_item, text=text, state="normal"
+        )
+        self._redraw()
+        del old_photo, old_onion
+
+    def set_photo(self, photo: tk.PhotoImage, reset: bool = False) -> None:
+        old_photo = self.photo
+        self.photo = photo
+        if reset:
+            self.zoom = 1.0
+            self.pan_x = 0.0
+            self.pan_y = 0.0
+        self.itemconfigure(self._text_item, text="", state="hidden")
+        self._redraw()
+        del old_photo
+
+    def set_onion(self, photo: tk.PhotoImage | None) -> None:
+        old_onion = self.onion_photo
+        self.onion_photo = photo
+        if photo is None:
+            self.itemconfigure(self._onion_item, image="", state="hidden")
+        self._redraw()
+        del old_onion
+
+    def set_checker(self, enabled: bool) -> None:
+        self.show_checker = bool(enabled)
+        self._redraw()
+
+    def reset_view(self) -> None:
+        self.zoom = 1.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self._redraw()
+
+    def _fit_scale(self) -> float:
+        if self.photo is None:
+            return 1.0
+        available_w = max(40, self.winfo_width() - 8)
+        available_h = max(40, self.winfo_height() - 8)
+        iw = max(1, self.photo.width())
+        ih = max(1, self.photo.height())
+        return min(1.0, available_w / iw, available_h / ih)
+
+    def _draw_checker(self, enabled: bool) -> None:
+        width = max(1, self.winfo_width())
+        height = max(1, self.winfo_height())
+        key = (enabled and self.photo is not None, width, height)
+        if key == self._checker_key:
+            return
+        self._checker_key = key
+        self.delete("checker")
+        if not enabled or self.photo is None:
+            self.configure(bg="#242424")
+            return
+        self.configure(bg=self.CHECKER_DARK)
+        size = self.CHECKER_SIZE
+        for row, y in enumerate(range(0, height, size)):
+            for col, x in enumerate(range(0, width, size)):
+                fill = self.CHECKER_LIGHT if (row + col) % 2 == 0 else self.CHECKER_DARK
+                self.create_rectangle(
+                    x, y, min(width, x + size), min(height, y + size),
+                    fill=fill, outline="", tags=("checker",),
+                )
+        self.tag_lower("checker")
+
+    def _redraw(self) -> None:
+        width = max(1, self.winfo_width())
+        height = max(1, self.winfo_height())
+        if self.photo is None:
+            self._draw_checker(False)
+            self.itemconfigure(self._image_item, image="", state="hidden")
+            self.itemconfigure(self._onion_item, image="", state="hidden")
+            self.coords(self._text_item, width / 2, height / 2)
+            self.itemconfigure(self._text_item, state="normal")
+            return
+
+        self._draw_checker(self.show_checker)
+        fit = self._fit_scale()
+        scale = fit * self.zoom
+        iw, ih = self.photo.width(), self.photo.height()
+        draw_w = max(1, int(round(iw * scale)))
+        draw_h = max(1, int(round(ih * scale)))
+        cx = width / 2 + self.pan_x
+        cy = height / 2 + self.pan_y
+        x = round(cx - draw_w / 2)
+        y = round(cy - draw_h / 2)
+        self.coords(self._image_item, x, y)
+        self.coords(self._onion_item, x, y)
+        self.itemconfigure(self._image_item, image=self.photo, state="normal")
+        if self.onion_photo is not None:
+            self.itemconfigure(
+                self._onion_item, image=self.onion_photo, state="normal"
+            )
+        else:
+            self.itemconfigure(self._onion_item, image="", state="hidden")
+        self.itemconfigure(self._text_item, state="hidden")
+        self.tag_raise(self._onion_item)
+        self.tag_raise(self._image_item)
+
+    def _start_pan(self, event) -> None:
+        if self.photo is not None:
+            self._drag_start = (event.x, event.y, self.pan_x, self.pan_y)
+            self.configure(cursor="fleur")
+
+    def _drag_pan(self, event) -> None:
+        if self.photo is None or self._drag_start is None:
+            return
+        x0, y0, px, py = self._drag_start
+        self.pan_x = px + event.x - x0
+        self.pan_y = py + event.y - y0
+        self._redraw()
+
+    def _end_pan(self, _event=None) -> None:
+        self._drag_start = None
+        self.configure(cursor="")
+
+    def _on_wheel(self, event) -> str:
+        if self.photo is None or not event.delta:
+            return "break"
+        fit = self._fit_scale()
+        old_scale = fit * self.zoom
+        factor = 1.2 if event.delta > 0 else 1 / 1.2
+        new_zoom = max(0.2, min(8.0, self.zoom * factor))
+        if old_scale > 0:
+            width = max(1, self.winfo_width())
+            height = max(1, self.winfo_height())
+            image_x = (event.x - width / 2 - self.pan_x) / old_scale
+            image_y = (event.y - height / 2 - self.pan_y) / old_scale
+            new_scale = fit * new_zoom
+            self.pan_x = event.x - width / 2 - image_x * new_scale
+            self.pan_y = event.y - height / 2 - image_y * new_scale
+        self.zoom = new_zoom
+        self._redraw()
+        return "break"
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -2364,6 +2570,8 @@ class App(tk.Tk):
         self.current_frame_index = 0
         self.current_native = (0, 0)
         self.frame_overview = None
+        self.favorites_path = BASE_DIR / "favorites.json"
+        self.favorites: list[dict] = self._load_favorites()
 
         self.filter_var = tk.StringVar()
         self.show_unnamed_var = tk.BooleanVar(value=False)
@@ -2399,11 +2607,22 @@ class App(tk.Tk):
         self.play_interval = 41
         self.playback_stop = threading.Event()
         self.playback_worker: PlaybackWorker | None = None
+        self.play_paths: list[str] = []
+        self.onion_token = 0
+        self.onion_after = None
+        self.onion_photo = None
         self.loop_var = tk.BooleanVar(value=True)
+        self.checker_var = tk.BooleanVar(value=True)
+        self.onion_var = tk.BooleanVar(value=False)
+        self.range_enabled_var = tk.BooleanVar(value=False)
+        self.range_start_var = tk.IntVar(value=1)
+        self.range_end_var = tk.IntVar(value=1)
+        self._syncing_range = False
         self._syncing_frame = False
         self.busy = False
         self.stop_event = threading.Event()
         self.worker: threading.Thread | None = None
+        self.pending_manifests: list[tuple[Path, dict]] | None = None
 
         self._build_style()
         self._build_menu()
@@ -2418,6 +2637,8 @@ class App(tk.Tk):
         self.after(100, self.poll_events)
         self._probe_tools_async()
         self.refresh_queue_summary()
+        self._update_favorites_button()
+        self._update_favorite_button()
 
     # -- 基础 ---------------------------------------------------------
 
@@ -2546,6 +2767,7 @@ class App(tk.Tk):
         file_menu.add_separator()
         file_menu.add_command(label="选择输出目录…", command=self.choose_output_dir)
         file_menu.add_command(label="打开输出目录", command=self.open_output_dir)
+        file_menu.add_command(label="收藏夹…", command=self.show_favorites)
         file_menu.add_separator()
         file_menu.add_command(label="退出", command=self.on_close)
         menubar.add_cascade(label="文件", menu=file_menu)
@@ -2642,6 +2864,10 @@ class App(tk.Tk):
         self.btn_stop.pack(side="left", padx=4)
         self.btn_clear = ttk.Button(buttons, text="清空队列", command=self.clear_queue)
         self.btn_clear.pack(side="left")
+        self.btn_asset_pack = ttk.Button(
+            buttons, text="批量素材包", command=self.asset_pack
+        )
+        self.btn_asset_pack.pack(side="left", padx=(4, 0))
 
         self.queue_progress = ttk.Progressbar(frame, mode="determinate", maximum=1, value=0)
         self.queue_progress.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
@@ -2695,11 +2921,9 @@ class App(tk.Tk):
         preview_box = tk.Frame(frame, bg="#242424", height=480)
         preview_box.grid(row=0, column=0, sticky="nsew")
         preview_box.grid_propagate(False)
-        self.preview_label = tk.Label(
-            preview_box, bg="#242424", fg="#9a9a9a",
-            text="选择一个 SWF，双击队列行加载动画",
-        )
-        self.preview_label.pack(fill="both", expand=True)
+        self.preview_view = PreviewView(preview_box)
+        self.preview_view.pack(fill="both", expand=True)
+        self.preview_view.set_message("选择一个 SWF，双击队列行加载动画")
 
         self.frame_info_var = tk.StringVar(value="—")
         ttk.Label(frame, textvariable=self.frame_info_var).grid(
@@ -2731,6 +2955,47 @@ class App(tk.Tk):
         ttk.Checkbutton(nav, text="循环", variable=self.loop_var).grid(
             row=0, column=5, padx=(4, 0)
         )
+        self.btn_fav_add = ttk.Button(
+            nav, text="☆ 收藏", width=7, command=self.toggle_favorite,
+            state="disabled",
+        )
+        self.btn_fav_add.grid(row=0, column=6, padx=(4, 0))
+
+        range_row = ttk.Frame(nav)
+        range_row.grid(row=1, column=0, columnspan=7, sticky="ew", pady=(4, 0))
+        ttk.Checkbutton(
+            range_row, text="仅区段", variable=self.range_enabled_var,
+            command=self._on_range_toggle,
+        ).pack(side="left")
+        ttk.Label(range_row, text="起").pack(side="left", padx=(6, 2))
+        self.range_start_spin = ttk.Spinbox(
+            range_row, from_=1, to=1, width=5,
+            textvariable=self.range_start_var,
+            command=self._on_range_change,
+        )
+        self.range_start_spin.pack(side="left")
+        self.range_start_spin.bind("<Return>", lambda _e: self._on_range_change())
+        self.range_start_spin.bind("<FocusOut>", lambda _e: self._on_range_change())
+        ttk.Label(range_row, text="止").pack(side="left", padx=(6, 2))
+        self.range_end_spin = ttk.Spinbox(
+            range_row, from_=1, to=1, width=5,
+            textvariable=self.range_end_var,
+            command=self._on_range_change,
+        )
+        self.range_end_spin.pack(side="left")
+        self.range_end_spin.bind("<Return>", lambda _e: self._on_range_change())
+        self.range_end_spin.bind("<FocusOut>", lambda _e: self._on_range_change())
+        ttk.Button(
+            range_row, text="起=当前",
+            command=lambda: self._set_range_boundary("start"),
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            range_row, text="止=当前",
+            command=lambda: self._set_range_boundary("end"),
+        ).pack(side="left", padx=(2, 0))
+        ttk.Button(
+            range_row, text="全段", command=self._reset_range,
+        ).pack(side="left", padx=(2, 0))
 
         opts = ttk.Frame(frame)
         opts.grid(row=3, column=0, sticky="ew", pady=(8, 0))
@@ -2763,6 +3028,17 @@ class App(tk.Tk):
             opts, text="保留原始画布（不裁边）",
             variable=self.layered_mode_var, command=self._on_layered_mode,
         ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(2, 0))
+        ttk.Checkbutton(
+            opts, text="棋盘格", variable=self.checker_var,
+            command=self._on_checker,
+        ).grid(row=2, column=4, sticky="w", padx=(8, 0), pady=(2, 0))
+        ttk.Checkbutton(
+            opts, text="洋葱皮", variable=self.onion_var,
+            command=self._on_onion,
+        ).grid(row=2, column=5, sticky="w", padx=(4, 0), pady=(2, 0))
+        ttk.Button(
+            opts, text="重置视图", command=self.preview_view.reset_view,
+        ).grid(row=2, column=6, sticky="w", padx=(6, 0), pady=(2, 0))
 
         self.estimate_var = tk.StringVar(value="预计尺寸：—")
         ttk.Label(frame, textvariable=self.estimate_var).grid(
@@ -2791,6 +3067,10 @@ class App(tk.Tk):
         self.btn_psd.pack(side="left", padx=4)
         self.btn_fla = ttk.Button(actions2, text="导出 FLA", command=self.export_fla)
         self.btn_fla.pack(side="left", padx=4)
+        self.btn_favorites = ttk.Button(
+            actions2, text="收藏夹 (0)", command=self.show_favorites
+        )
+        self.btn_favorites.pack(side="left", padx=4)
 
         self.export_progress = ttk.Progressbar(frame, mode="determinate", maximum=1, value=0)
         self.export_progress.grid(row=7, column=0, sticky="ew", pady=(6, 0))
@@ -2904,8 +3184,12 @@ class App(tk.Tk):
         self.anim_count_var.set("未加载 SWF")
         self.frame_info_var.set("—")
         self.estimate_var.set("预计尺寸：—")
-        self.preview_label.configure(image="", text="选择一个 SWF，双击队列行加载动画")
+        self.preview_view.set_message("选择一个 SWF，双击队列行加载动画")
         self.preview_photo = None
+        self.range_enabled_var.set(False)
+        self.range_start_var.set(1)
+        self.range_end_var.set(1)
+        self._update_favorite_button()
         self._update_output_hint()
         self.refresh_queue_summary()
         self.log("已清空队列（缓存文件仍保留）")
@@ -2962,6 +3246,7 @@ class App(tk.Tk):
         self.current_anim = None
         self.current_frame_index = 0
         self._reset_playback()
+        self._update_favorite_button()
         self.refresh_animations()
         self._update_output_hint()
         self.log(f"已加载 {job.path.name}：{len(job.animations)} 动画 / {job.frame_count} 帧")
@@ -3037,9 +3322,13 @@ class App(tk.Tk):
         self._cancel_playback_build()
         self._close_frame_overview()
         self.play_frames = []
+        self.play_paths = []
         self.play_ready = False
         self.play_anim_path = None
         self.play_requested = False
+        self.onion_token += 1
+        self.onion_photo = None
+        self.preview_view.set_onion(None)
         try:
             self.btn_play.configure(state="disabled", text="▶ 播放")
             self.btn_overview.configure(state="disabled")
@@ -3047,9 +3336,18 @@ class App(tk.Tk):
             pass
         self.current_anim = anim
         self.current_frame_index = 0
+        self._update_favorite_button()
         self.preview_token += 1
         self.preview_exact_seq = -1
         count = max(1, len(anim.frames))
+        self._syncing_range = True
+        self.range_enabled_var.set(False)
+        self.range_start_var.set(1)
+        self.range_end_var.set(count)
+        self.range_start_spin.configure(from_=1, to=count, state="normal")
+        self.range_end_spin.configure(from_=1, to=count, state="normal")
+        self.btn_export_all.configure(text="导出该动画全部帧")
+        self._syncing_range = False
         self._syncing_frame = True
         self.frame_scale.configure(from_=1, to=count, state="normal" if count > 1 else "disabled")
         self.frame_scale_var.set(1)
@@ -3060,10 +3358,8 @@ class App(tk.Tk):
         self.preview_exact_seq = -1
         self._update_frame_info()
         self.estimate_var.set("预计尺寸：—")
-        self.preview_label.configure(
-            image="",
-            text=f"正在渲染 {anim.display_name} 第 1 帧…",
-        )
+        self.preview_view.set_message(f"正在渲染 {anim.display_name} 第 1 帧…")
+        self.preview_view.reset_view()
         self.preview_photo = None
         self.schedule_preview(10)
         self._start_playback_build(anim)
@@ -3106,6 +3402,7 @@ class App(tk.Tk):
         self.frame_var.set(index + 1)
         self._syncing_frame = False
         self._update_frame_info()
+        self._update_favorite_button()
         if self.frame_overview is not None:
             try:
                 if self.frame_overview.winfo_exists():
@@ -3115,6 +3412,7 @@ class App(tk.Tk):
         if preview:
             if self.play_ready and self.play_anim_path == self.current_anim.path:
                 self._show_play_frame(index)
+                self._update_onion()
             else:
                 self.schedule_preview(120)
 
@@ -3136,10 +3434,108 @@ class App(tk.Tk):
         raw = ""
         if anim.label and anim.cn_name and anim.cn_name != anim.label:
             raw = f"  ·  {anim.label}"
+        range_text = ""
+        if self.range_enabled_var.get():
+            start, end = self._range()
+            range_text = f"  ·  区段 {start + 1}–{end + 1}"
         self.frame_info_var.set(
             f"{anim.display_name}{raw}  ·  #{anim.sprite_id}  ·  "
             f"{index + 1}/{len(anim.frames)} 帧（#{stem}）  ·  {mode}"
+            f"{range_text}"
         )
+
+    def _range(self) -> tuple[int, int]:
+        """返回当前生效的 0-based 闭区间；区段关闭时返回整段。"""
+        if self.current_anim is None or not self.current_anim.frames:
+            return 0, -1
+        count = len(self.current_anim.frames)
+        if not self.range_enabled_var.get():
+            return 0, count - 1
+        try:
+            start = int(self.range_start_var.get()) - 1
+            end = int(self.range_end_var.get()) - 1
+        except (ValueError, tk.TclError):
+            start, end = 0, count - 1
+        start = max(0, min(count - 1, start))
+        end = max(0, min(count - 1, end))
+        if start > end:
+            start, end = end, start
+        return start, end
+
+    def _on_range_toggle(self) -> None:
+        if self.current_anim is None:
+            return
+        self._on_range_change()
+        if self.range_enabled_var.get():
+            start, end = self._range()
+            if not (start <= self.current_frame_index <= end):
+                self._set_frame_index(start)
+            self.status_var.set(f"仅播放/导出区段：第 {start + 1}–{end + 1} 帧")
+            self.btn_export_all.configure(text="导出区段帧")
+        else:
+            self.status_var.set("已关闭区段限制")
+            self.btn_export_all.configure(text="导出该动画全部帧")
+        self._update_frame_info()
+
+    def _on_range_change(self) -> None:
+        if self._syncing_range or self.current_anim is None:
+            return
+        count = len(self.current_anim.frames)
+        if count <= 0:
+            return
+        try:
+            start = int(self.range_start_var.get())
+            end = int(self.range_end_var.get())
+        except (ValueError, tk.TclError):
+            start, end = 1, count
+        start = max(1, min(count, start))
+        end = max(1, min(count, end))
+        if start > end:
+            start, end = end, start
+        self._syncing_range = True
+        self.range_start_var.set(start)
+        self.range_end_var.set(end)
+        self._syncing_range = False
+        self.btn_export_all.configure(
+            text="导出区段帧" if self.range_enabled_var.get()
+            else "导出该动画全部帧"
+        )
+        if self.range_enabled_var.get():
+            self.status_var.set(f"仅播放/导出区段：第 {start}–{end} 帧")
+        self._update_frame_info()
+
+    def _set_range_boundary(self, which: str) -> None:
+        if self.current_anim is None:
+            return
+        value = self.current_frame_index + 1
+        self._syncing_range = True
+        try:
+            start = int(self.range_start_var.get())
+            end = int(self.range_end_var.get())
+        except (ValueError, tk.TclError):
+            start, end = 1, len(self.current_anim.frames)
+        if which == "start":
+            self.range_start_var.set(value)
+            if value > end:
+                self.range_end_var.set(value)
+        else:
+            self.range_end_var.set(value)
+            if value < start:
+                self.range_start_var.set(value)
+        self._syncing_range = False
+        self._on_range_change()
+
+    def _reset_range(self) -> None:
+        if self.current_anim is None:
+            return
+        self._syncing_range = True
+        self.range_start_var.set(1)
+        self.range_end_var.set(len(self.current_anim.frames))
+        self._syncing_range = False
+        self.range_enabled_var.set(False)
+        self.btn_export_all.configure(text="导出该动画全部帧")
+        self._update_frame_info()
+        self.status_var.set("已恢复整段")
 
     # -- 预览 ---------------------------------------------------------
 
@@ -3156,6 +3552,10 @@ class App(tk.Tk):
         if self.current_anim is None or not self.current_anim.frames:
             return
         svg = self.current_anim.frames[self.current_frame_index]
+        if self.onion_var.get():
+            self.onion_token += 1
+            self.onion_photo = None
+            self.preview_view.set_onion(None)
         token = f"{self.preview_token}:fast"
         self.preview_manager.request(svg, token, 460, use_filters=False)
         self.status_var.set("预览渲染中…")
@@ -3166,6 +3566,9 @@ class App(tk.Tk):
             return
         if self.playing:
             self.pause_playback(update_preview=False)
+        self.onion_token += 1
+        self.onion_photo = None
+        self.preview_view.set_onion(None)
         svg = self.current_anim.frames[self.current_frame_index]
         token = f"{self.preview_token}:exact"
         self.exact_manager.request(svg, token, 460, use_filters=True)
@@ -3193,7 +3596,7 @@ class App(tk.Tk):
                 self.log(f"精确预览失败：{error}")
                 self.status_var.set("精确预览失败（快速预览仍可用）")
                 return
-            self.preview_label.configure(image="", text=f"预览失败：{error}")
+            self.preview_view.set_message(f"预览失败：{error}")
             self.preview_photo = None
             self.status_var.set("预览失败")
             self.log(f"预览失败：{error}")
@@ -3201,11 +3604,11 @@ class App(tk.Tk):
         try:
             image = tk.PhotoImage(file=path)
         except Exception as exc:
-            self.preview_label.configure(image="", text=f"预览加载失败：{exc}")
+            self.preview_view.set_message(f"预览加载失败：{exc}")
             self.status_var.set("预览失败")
             return
         self.preview_photo = image
-        self.preview_label.configure(image=image, text="")
+        self.preview_view.set_photo(image)
         self.current_native = native
         if kind == "exact":
             self.preview_exact_seq = seq
@@ -3304,6 +3707,7 @@ class App(tk.Tk):
             self.status_var.set("动画帧加载失败")
             return
         self.play_frames = frames
+        self.play_paths = paths
         self.play_ready = True
         self.play_anim_path = anim.path
         self.btn_play.configure(state="normal", text="▶ 播放")
@@ -3316,6 +3720,7 @@ class App(tk.Tk):
         if self.preview_exact_seq != self.preview_token:
             self._show_play_frame(self.current_frame_index)
             self._update_frame_info()
+            self._update_onion()
         if self.play_requested:
             self.start_playback()
 
@@ -3324,7 +3729,11 @@ class App(tk.Tk):
             return
         self.play_ready = False
         self.play_frames = []
+        self.play_paths = []
         self.play_requested = False
+        self.onion_token += 1
+        self.onion_photo = None
+        self.preview_view.set_onion(None)
         self._close_frame_overview()
         self.btn_play.configure(state="disabled", text="▶ 播放")
         self.btn_overview.configure(state="disabled")
@@ -3336,7 +3745,7 @@ class App(tk.Tk):
             return
         image = self.play_frames[index]
         self.preview_photo = image
-        self.preview_label.configure(image=image, text="")
+        self.preview_view.set_photo(image)
 
     def toggle_play(self) -> None:
         if self.current_anim is None:
@@ -3353,27 +3762,51 @@ class App(tk.Tk):
     def start_playback(self) -> None:
         if not self.play_frames:
             return
+        if self.range_enabled_var.get():
+            start, end = self._range()
+            if not (start <= self.current_frame_index <= end):
+                self._set_frame_index(start, preview=False)
         self.playing = True
         self.play_requested = False
         self.preview_exact_seq = -1
         self.btn_play.configure(text="⏸ 暂停")
         self._show_play_frame(self.current_frame_index)
         self._update_frame_info()
+        self._update_onion()
         fps = 24.0
         if self.current_job is not None:
             fps = self.current_job.frame_rate or 24.0
-        self.status_var.set(f"播放中 · {fps:.0f} fps")
+        if self.range_enabled_var.get():
+            start, end = self._range()
+            self.status_var.set(
+                f"播放中 · {fps:.0f} fps · 区段 {start + 1}–{end + 1}"
+            )
+        else:
+            self.status_var.set(f"播放中 · {fps:.0f} fps")
         self._play_after = self.after(self.play_interval, self._play_tick)
 
     def _play_tick(self) -> None:
         self._play_after = None
         if not self.playing or not self.play_frames:
             return
-        count = len(self.play_frames)
-        if not self.loop_var.get() and self.current_frame_index >= count - 1:
-            self.pause_playback()
-            return
-        next_index = (self.current_frame_index + 1) % count
+        if self.range_enabled_var.get():
+            start, end = self._range()
+            current = self.current_frame_index
+            if current < start or current >= end:
+                next_index = start
+            else:
+                next_index = current + 1
+                if next_index > end:
+                    if not self.loop_var.get():
+                        self.pause_playback()
+                        return
+                    next_index = start
+        else:
+            count = len(self.play_frames)
+            if not self.loop_var.get() and self.current_frame_index >= count - 1:
+                self.pause_playback()
+                return
+            next_index = (self.current_frame_index + 1) % count
         self._set_frame_index(next_index, preview=False)
         self._show_play_frame(next_index)
         self._play_after = self.after(self.play_interval, self._play_tick)
@@ -3398,7 +3831,11 @@ class App(tk.Tk):
             if self.play_ready and self.play_anim_path == self.current_anim.path:
                 self._show_play_frame(self.current_frame_index)
                 self._update_frame_info()
+                self._update_onion()
             else:
+                self.onion_token += 1
+                self.onion_photo = None
+                self.preview_view.set_onion(None)
                 self.schedule_preview(20)
 
     def _reset_playback(self) -> None:
@@ -3406,9 +3843,13 @@ class App(tk.Tk):
         self._cancel_playback_build()
         self._close_frame_overview()
         self.play_frames = []
+        self.play_paths = []
         self.play_ready = False
         self.play_anim_path = None
         self.play_requested = False
+        self.onion_token += 1
+        self.onion_photo = None
+        self.preview_view.set_onion(None)
         try:
             self.btn_play.configure(state="disabled", text="▶ 播放")
             self.btn_overview.configure(state="disabled")
@@ -3443,19 +3884,20 @@ class App(tk.Tk):
 
     # -- 导出 ---------------------------------------------------------
 
-    def _pet_folder_name(self) -> str:
-        if self.current_job is None:
+    def _pet_folder_name(self, job: SwfJob | None = None) -> str:
+        job = job or self.current_job
+        if job is None:
             return "未命名"
-        parent = self.current_job.path.parent.name
+        parent = job.path.parent.name
         if parent in ("洛克王国", "封面工具", "task", "地图", "封面") or not parent:
-            return safe_name(self.current_job.path.stem, 50)
+            return safe_name(job.path.stem, 50)
         return safe_name(parent, 50)
 
     def _export_out_dir(self, job: SwfJob | None = None) -> Path:
         job = job or self.current_job
         if self.source_mode_var.get() and job is not None:
             return job.path.parent / self._source_subdir()
-        return Path(self.out_dir_var.get()) / self._pet_folder_name()
+        return Path(self.out_dir_var.get()) / self._pet_folder_name(job)
 
     def _export_target_dir(self) -> Path:
         base = self._export_out_dir()
@@ -3467,6 +3909,271 @@ class App(tk.Tk):
         if self.layered_mode_var.get():
             return False
         return bool(self.trim_var.get())
+
+    def _load_favorites(self) -> list[dict]:
+        try:
+            data = json.loads(self.favorites_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data = data.get("favorites", [])
+            if not isinstance(data, list):
+                return []
+            return [
+                r for r in data
+                if isinstance(r, dict) and r.get("anim") and "index" in r
+            ]
+        except Exception:
+            return []
+
+    def _save_favorites(self) -> None:
+        try:
+            self.favorites_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.favorites_path.with_suffix(".json.tmp")
+            tmp.write_text(
+                json.dumps(
+                    {"version": 1, "favorites": self.favorites},
+                    ensure_ascii=False, indent=2,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(tmp, self.favorites_path)
+        except Exception as exc:
+            self.log(f"收藏夹保存失败：{exc}")
+
+    def _update_favorites_button(self) -> None:
+        try:
+            self.btn_favorites.configure(text=f"收藏夹 ({len(self.favorites)})")
+        except Exception:
+            pass
+
+    def _current_favorite_index(self) -> int:
+        if self.current_anim is None or not self.current_anim.frames:
+            return -1
+        frame = self.current_anim.frames[self.current_frame_index]
+        anim_text = str(self.current_anim.path)
+        for i, record in enumerate(self.favorites):
+            if (str(record.get("anim", "")) == anim_text
+                    and str(record.get("frame", "")) == frame.name):
+                return i
+        return -1
+
+    def _update_favorite_button(self) -> None:
+        try:
+            if self.current_anim is None or not self.current_anim.frames:
+                self.btn_fav_add.configure(text="☆ 收藏", state="disabled")
+                return
+            index = self._current_favorite_index()
+            self.btn_fav_add.configure(
+                text="★ 取消收藏" if index >= 0 else "☆ 收藏",
+                state="normal",
+            )
+        except Exception:
+            pass
+
+    def toggle_favorite(self) -> None:
+        if self.current_anim is None or not self.current_anim.frames:
+            messagebox.showinfo(APP_TITLE, "请先选择一个动画。")
+            return
+        index = self._current_favorite_index()
+        if index >= 0:
+            removed = self.favorites.pop(index)
+            self._save_favorites()
+            self._update_favorite_button()
+            self._update_favorites_button()
+            self.status_var.set("已取消收藏")
+            self.log(f"取消收藏：{removed.get('display', '')} #{removed.get('frame_no', '')}")
+            return
+        anim = self.current_anim
+        frame_index = self.current_frame_index
+        frame = anim.frames[frame_index]
+        frame_no = frame.stem if frame.stem.isdigit() else str(frame_index + 1)
+        record = {
+            "swf": str(self.current_job.path) if self.current_job is not None else "",
+            "anim": str(anim.path),
+            "sprite_id": anim.sprite_id,
+            "label": anim.label,
+            "display": anim.display_name,
+            "index": frame_index,
+            "frame": frame.name,
+            "frame_no": int(frame_no),
+            "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        self.favorites.append(record)
+        self._save_favorites()
+        self._update_favorite_button()
+        self._update_favorites_button()
+        self.status_var.set(f"已收藏第 {frame_index + 1} 帧")
+        self.log(f"收藏：{anim.display_name} 第 {frame_index + 1} 帧（{frame.name}）")
+
+    def _find_job_for_swf(self, swwf: str) -> SwfJob | None:
+        if not swwf:
+            return None
+        target = os.path.normcase(str(Path(swwf)))
+        for job in self.job_order:
+            if os.path.normcase(str(job.path)) == target:
+                return job
+        return None
+
+    def _find_anim_for_record(self, job: SwfJob, record: dict) -> SpriteAnimation | None:
+        anim_text = str(record.get("anim", ""))
+        for anim in job.animations:
+            if str(anim.path) == anim_text:
+                return anim
+        try:
+            sprite_id = int(record.get("sprite_id", -1))
+        except Exception:
+            return None
+        for anim in job.animations:
+            if anim.sprite_id == sprite_id:
+                return anim
+        return None
+
+    def jump_to_favorite(self, record: dict) -> bool:
+        if self.busy:
+            return False
+        swwf = Path(str(record.get("swf", "")))
+        if not swwf.is_file():
+            messagebox.showerror(APP_TITLE, f"收藏帧所属 SWF 不存在：\n{swwf}")
+            return False
+        job = self._find_job_for_swf(str(swwf))
+        if job is None:
+            self.add_job(swwf)
+            job = self._find_job_for_swf(str(swwf))
+        if job is None:
+            messagebox.showerror(APP_TITLE, "无法加入这个 SWF。")
+            return False
+        if not job.animations:
+            if job.is_cached():
+                job.scan()
+            else:
+                messagebox.showinfo(
+                    APP_TITLE,
+                    "这个 SWF 还没有解包，请先在队列里解包后再跳到收藏帧。",
+                )
+                return False
+        if self.current_job is not job:
+            self.load_job(job)
+            self.after(80, lambda rec=record: self._apply_favorite_record(rec))
+        else:
+            self._apply_favorite_record(record)
+        return True
+
+    def _apply_favorite_record(self, record: dict) -> None:
+        if self.busy or self.current_job is None:
+            return
+        anim = self._find_anim_for_record(self.current_job, record)
+        if anim is None:
+            messagebox.showinfo(
+                APP_TITLE,
+                "找不到这个收藏帧对应的动画；缓存可能已被清理，请重新解包。",
+            )
+            return
+        if self.current_anim is None or self.current_anim.path != anim.path:
+            self.set_animation(anim)
+        for iid, candidate in self.anim_map.items():
+            if candidate.path == anim.path:
+                self.anim_tree.selection_set(iid)
+                self.anim_tree.focus(iid)
+                self.anim_tree.see(iid)
+                break
+        try:
+            index = int(record.get("index", 0))
+        except Exception:
+            index = 0
+        self._set_frame_index(index)
+        self.status_var.set(
+            f"已跳到收藏帧：{anim.display_name} 第 {index + 1} 帧"
+        )
+
+    def show_favorites(self) -> None:
+        if not self.favorites:
+            messagebox.showinfo(APP_TITLE, "收藏夹为空。选中一帧后点「☆ 收藏」即可加入。")
+            return
+        FavoritesDialog(self)
+
+    def remove_favorites(self, records: list[dict]) -> None:
+        keys = {(str(r.get("anim", "")), str(r.get("frame", ""))) for r in records}
+        self.favorites = [
+            f for f in self.favorites
+            if (str(f.get("anim", "")), str(f.get("frame", ""))) not in keys
+        ]
+        self._save_favorites()
+        self._update_favorites_button()
+        self._update_favorite_button()
+        self.status_var.set(f"收藏夹剩余 {len(self.favorites)} 帧")
+
+    def export_favorites(self) -> None:
+        if self.busy:
+            return
+        if not self.favorites:
+            messagebox.showinfo(APP_TITLE, "收藏夹为空。")
+            return
+        if self.playing:
+            self.pause_playback(update_preview=False)
+        target = self._parse_target()
+        if target is None:
+            return
+        tasks: list[tuple[Path, Path]] = []
+        missing: list[str] = []
+        out_dirs: set[Path] = set()
+        seen: set[Path] = set()
+        for record in self.favorites:
+            anim_path = Path(str(record.get("anim", "")))
+            frame_name = str(record.get("frame", ""))
+            frame = anim_path / frame_name
+            if not frame.is_file():
+                missing.append(str(frame))
+                continue
+            swwf = Path(str(record.get("swf", "")))
+            job = self._find_job_for_swf(str(swwf))
+            if job is None:
+                job = make_job(swwf, Path(self.cfg.get("cache_dir")))
+            out_dir = self._export_out_dir(job) / "收藏帧"
+            label = str(record.get("label", "")) or anim_path.name
+            file_label = safe_name(label.split(".")[-1], 50)
+            try:
+                sprite_id = int(record.get("sprite_id", 0))
+                frame_no = int(record.get("frame_no", 1))
+            except Exception:
+                continue
+            out_path = out_dir / (
+                f"{file_label}_{sprite_id}_f{frame_no:03d}_{target}px.png"
+            )
+            if out_path in seen:
+                continue
+            seen.add(out_path)
+            out_dirs.add(out_dir)
+            tasks.append((frame, out_path))
+        if missing:
+            if not tasks:
+                messagebox.showerror(
+                    APP_TITLE,
+                    f"收藏夹里的源帧都找不到了（缓存可能已清理）：\n{missing[0]}",
+                )
+                return
+            if not messagebox.askyesno(
+                APP_TITLE,
+                f"有 {len(missing)} 个收藏帧的缓存文件缺失，跳过它们并导出其余 "
+                f"{len(tasks)} 帧吗？",
+            ):
+                return
+        if not tasks:
+            messagebox.showinfo(APP_TITLE, "没有可导出的收藏帧。")
+            return
+        for out_dir in out_dirs:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        if any(out.is_file() for _, out in tasks):
+            if not messagebox.askyesno(
+                APP_TITLE, "有同名收藏帧已存在，继续会覆盖。继续吗？"
+            ):
+                return
+        if not self._confirm_disk_space(
+            next(iter(out_dirs)), max(200, len(tasks) * 20), "导出收藏帧"
+        ):
+            return
+        self.log(
+            f"开始导出收藏帧：{len(tasks)} 帧，最长边 {target}px"
+        )
+        self._start_export(tasks, target)
 
     def _on_layered_mode(self) -> None:
         layered = bool(self.layered_mode_var.get())
@@ -3480,6 +4187,84 @@ class App(tk.Tk):
             self.trim_var.set(True)
             self.log("已关闭保留原始画布，恢复裁掉透明边")
         self._update_estimate()
+
+    def _on_checker(self) -> None:
+        self.preview_view.set_checker(bool(self.checker_var.get()))
+
+    def _on_onion(self) -> None:
+        self._update_onion()
+
+    def _update_onion(self) -> None:
+        self.onion_token += 1
+        token = self.onion_token
+        if self.onion_after is not None:
+            try:
+                self.after_cancel(self.onion_after)
+            except Exception:
+                pass
+            self.onion_after = None
+        if (not self.onion_var.get()
+                or self.playing
+                or not self.play_ready
+                or self.current_anim is None
+                or self.play_anim_path != self.current_anim.path
+                or self.current_frame_index <= 0):
+            self.onion_photo = None
+            self.preview_view.set_onion(None)
+            return
+        index = self.current_frame_index - 1
+        if index >= len(self.play_paths):
+            self.onion_photo = None
+            self.preview_view.set_onion(None)
+            return
+        src = Path(self.play_paths[index])
+        if not src.is_file():
+            self.onion_photo = None
+            self.preview_view.set_onion(None)
+            return
+        self.status_var.set("洋葱皮生成中…")
+        self.onion_after = self.after(
+            80, lambda: self._start_onion_build(src, token)
+        )
+
+    def _start_onion_build(self, src: Path, token: int) -> None:
+        self.onion_after = None
+        threading.Thread(
+            target=self._build_onion, args=(src, token), daemon=True
+        ).start()
+
+    def _build_onion(self, src: Path, token: int) -> None:
+        try:
+            stat = src.stat()
+            key = hashlib.md5(
+                f"v1|{src}|{stat.st_mtime_ns}|{stat.st_size}|0.35".encode("utf-8")
+            ).hexdigest()[:12]
+            out_dir = Path(self.cfg.get("cache_dir")) / "preview" / "onion"
+            out = out_dir / f"{key}.png"
+            if not out.is_file() or out.stat().st_size == 0:
+                ok, msg = self.tool.make_onion_png(src, out, 0.35)
+                if not ok:
+                    self.post(("onion", token, "", msg))
+                    return
+            self.post(("onion", token, str(out), ""))
+        except Exception as exc:
+            self.post(("onion", token, "", str(exc)))
+
+    def _on_onion_ready(self, token: int, path: str, error: str) -> None:
+        if token != self.onion_token or self.playing or not self.onion_var.get():
+            return
+        if error or not path:
+            self.log(f"洋葱皮生成失败：{error}")
+            return
+        try:
+            image = tk.PhotoImage(file=path)
+        except Exception as exc:
+            self.log(f"洋葱皮加载失败：{exc}")
+            return
+        self.onion_photo = image
+        self.preview_view.set_onion(image)
+        if self.status_var.get() == "洋葱皮生成中…":
+            self.status_var.set("洋葱皮已显示")
 
     def _confirm_disk_space(self, path: Path, need_mb: int, action: str) -> bool:
         try:
@@ -3535,14 +4320,20 @@ class App(tk.Tk):
         if target is None:
             return
         anim = self.current_anim
-        count = len(anim.frames)
+        start, end = self._range()
+        count = end - start + 1
+        range_label = (
+            f"区段 第 {start + 1}–{end + 1} 帧（{count} 帧）"
+            if self.range_enabled_var.get()
+            else f"全部 {count} 帧"
+        )
         keep_filters = bool(self.export_filters_var.get())
         seconds_per_frame = (45 if target >= 4096 else 20) if keep_filters else 1
         estimate = max(2, int(count * seconds_per_frame / 4))
         mode = "保留滤镜（完整发光）" if keep_filters else "去滤镜（快速）"
         if not messagebox.askyesno(
             APP_TITLE,
-            f"将导出「{anim.display_name}」全部 {count} 帧，最长边 {target}px。\n"
+            f"将导出「{anim.display_name}」{range_label}，最长边 {target}px。\n"
             f"模式：{mode}\n预计约 {estimate} 秒，可能产生较大文件。继续吗？",
         ):
             return
@@ -3550,9 +4341,10 @@ class App(tk.Tk):
         if not self._confirm_disk_space(out_dir, max(400, count * 20), "导出全部帧"):
             return
         out_dir.mkdir(parents=True, exist_ok=True)
-        self.log(f"输出目录：{out_dir}")
+        self.log(f"输出目录：{out_dir}（{range_label}）")
         tasks: list[tuple[Path, Path]] = []
-        for index, frame in enumerate(anim.frames):
+        for index in range(start, end + 1):
+            frame = anim.frames[index]
             frame_no = frame.stem if frame.stem.isdigit() else str(index + 1)
             name = f"{anim.file_label}_{anim.sprite_id}_f{int(frame_no):03d}_{target}px.png"
             tasks.append((frame, out_dir / name))
@@ -3560,6 +4352,132 @@ class App(tk.Tk):
             if not messagebox.askyesno(APP_TITLE, "有同名文件已存在，继续会覆盖。继续吗？"):
                 return
         self._start_export(tasks, target)
+
+    def asset_pack(self) -> None:
+        """按动画批量导出代表帧，并生成 manifest.json 素材清单。"""
+        if self.busy:
+            return
+        if self.current_job is None:
+            messagebox.showinfo(APP_TITLE, "请先加载一个 SWF。")
+            return
+        if self.playing:
+            self.pause_playback(update_preview=False)
+        selected = [
+            self.anim_map[iid]
+            for iid in self.anim_tree.selection()
+            if iid in self.anim_map
+        ]
+        current_named = [a for a in self.current_job.animations if a.label]
+        cached_jobs: list[SwfJob] = []
+        for job in self.job_order:
+            if not job.animations and job.is_cached():
+                job.scan()
+            if job.animations:
+                cached_jobs.append(job)
+        all_named = sum(
+            len([a for a in job.animations if a.label]) for job in cached_jobs
+        )
+        all_total = sum(len(job.animations) for job in cached_jobs)
+        dialog = AssetPackDialog(
+            self, len(selected), len(current_named), all_named,
+            len(cached_jobs), len(self.current_job.animations), all_total,
+        )
+        self.wait_window(dialog)
+        result = dialog.result
+        if not result:
+            return
+
+        jobs = [self.current_job] if result["scope"] == "current" else cached_jobs
+        if not jobs:
+            messagebox.showinfo(APP_TITLE, "队列里没有已解包的 SWF。")
+            return
+        target = int(result["target"])
+        use_filters = bool(result["use_filters"])
+        tasks: list[tuple[Path, Path]] = []
+        manifests: list[tuple[Path, dict]] = []
+        out_dirs: list[Path] = []
+        for job in jobs:
+            if result["scope"] == "current" and result["anims"] == "selected":
+                anims = selected or (
+                    [self.current_anim] if self.current_anim is not None else []
+                )
+            elif result["anims"] == "all":
+                anims = list(job.animations)
+            else:
+                anims = [a for a in job.animations if a.label]
+            if not anims:
+                continue
+            out_dir = self._export_out_dir(job) / "素材包"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_dirs.append(out_dir)
+            manifest_entries: list[dict] = []
+            manifest_name = "manifest.json"
+            if any(path.parent == out_dir for path, _ in manifests):
+                manifest_name = f"manifest_{safe_name(job.path.stem, 40)}.json"
+            for anim in anims:
+                n = len(anim.frames)
+                if n <= 0:
+                    continue
+                if result["frames"] == "first":
+                    indices = [0]
+                else:
+                    indices = sorted({0, (n - 1) // 2, n - 1})
+                for index in indices:
+                    frame = anim.frames[index]
+                    frame_no = frame.stem if frame.stem.isdigit() else str(index + 1)
+                    name = (
+                        f"{anim.file_label}_{anim.sprite_id}_"
+                        f"f{int(frame_no):03d}_{target}px.png"
+                    )
+                    out_path = out_dir / name
+                    tasks.append((frame, out_path))
+                    manifest_entries.append({
+                        "animation": anim.display_name,
+                        "class": anim.label,
+                        "sprite_id": anim.sprite_id,
+                        "frame_index": index + 1,
+                        "frame_no": int(frame_no),
+                        "file": name,
+                    })
+            if manifest_entries:
+                manifests.append((
+                    out_dir / manifest_name,
+                    {
+                        "tool": APP_TITLE,
+                        "version": APP_VERSION,
+                        "swf": str(job.path),
+                        "pet": job.path.parent.name,
+                        "target": target,
+                        "use_filters": use_filters,
+                        "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "frames": manifest_entries,
+                    },
+                ))
+        if not tasks:
+            messagebox.showinfo(APP_TITLE, "没有匹配到可导出的动画。")
+            return
+        if not messagebox.askyesno(
+            APP_TITLE,
+            f"将为 {len(jobs)} 个 SWF 导出 {len(tasks)} 帧素材，最长边 {target}px。\n"
+            f"模式：{'保留滤镜（慢）' if use_filters else '去滤镜（快速）'}\n"
+            f"输出到各自的「素材包」目录并生成清单。继续吗？",
+        ):
+            return
+        if not self._confirm_disk_space(
+            out_dirs[0], max(400, len(tasks) * 20), "批量素材包"
+        ):
+            return
+        if any(out.is_file() for _, out in tasks):
+            if not messagebox.askyesno(
+                APP_TITLE, "素材包里已有同名文件，继续会覆盖。继续吗？"
+            ):
+                return
+        self.log(
+            f"开始批量素材包：{len(jobs)} 个 SWF / {len(tasks)} 帧 / {target}px"
+        )
+        self._start_export(
+            tasks, target, manifests=manifests, use_filters=use_filters
+        )
 
     def export_selected_animations(self) -> None:
         """把动画列表里多选的动画各导出首帧；保留原始画布时不裁边。"""
@@ -3609,20 +4527,51 @@ class App(tk.Tk):
                 return
         self._start_export(tasks, target)
 
-    def _start_export(self, tasks: list[tuple[Path, Path]], target: int) -> None:
+    def _write_pending_manifests(self) -> None:
+        if not self.pending_manifests:
+            return
+        manifests = self.pending_manifests
+        self.pending_manifests = None
+        for path, data in manifests:
+            try:
+                frames = data.get("frames", [])
+                for entry in frames:
+                    out = path.parent / str(entry.get("file", ""))
+                    entry["exists"] = out.is_file()
+                    if entry["exists"]:
+                        try:
+                            entry["bytes"] = out.stat().st_size
+                        except OSError:
+                            pass
+                data["written"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(
+                    json.dumps(data, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                self.log(f"素材包清单已写入：{path}")
+            except Exception as exc:
+                self.log(f"素材包清单写入失败：{path}：{exc}")
+
+    def _start_export(self, tasks: list[tuple[Path, Path]], target: int,
+                      manifests: list[tuple[Path, dict]] | None = None,
+                      use_filters: bool | None = None) -> None:
         if not self.tool.magick_ok:
             messagebox.showerror(APP_TITLE, "未找到 ImageMagick，请先在「设置」里指定 magick.exe。")
             self.open_settings()
             return
+        self.pending_manifests = manifests
         self.stop_event = threading.Event()
         self.set_busy(True)
         self.export_progress.configure(maximum=max(1, len(tasks)), value=0)
-        mode = "保留滤镜" if self.export_filters_var.get() else "去滤镜快速导出"
+        if use_filters is None:
+            use_filters = bool(self.export_filters_var.get())
+        mode = "保留滤镜" if use_filters else "去滤镜快速导出"
         layout = "原始画布" if self.layered_mode_var.get() else "裁边"
         self.log(f"开始导出 {len(tasks)} 帧，最长边 {target}px，{mode}，{layout}…")
         self.worker = ExportWorker(
             self, self.tool, tasks, target, self._export_trim(), self.stop_event,
-            use_filters=bool(self.export_filters_var.get()),
+            use_filters=bool(use_filters),
             strip_dir=Path(self.cfg.get("cache_dir")) / "preview" / "stripped",
         )
         self.worker.start()
@@ -3706,29 +4655,40 @@ class App(tk.Tk):
 
         anim = self.current_anim
         out_dir = self._export_out_dir() / "视频"
+        start, end = self._range()
+        frame_count = end - start + 1
+        range_enabled = bool(self.range_enabled_var.get())
+        range_suffix = f"_f{start + 1:03d}-{end + 1:03d}" if range_enabled else ""
         fps = 24.0
         if self.current_job is not None:
             fps = self.current_job.frame_rate or 24.0
-        dialog = MovDialog(self, anim, out_dir, fps)
+        dialog = MovDialog(
+            self, anim, out_dir, fps,
+            frame_range=(start, end) if range_enabled else None,
+        )
         self.wait_window(dialog)
         result = dialog.result
         if not result:
             return
 
         target = int(result["target"])
-        out_path = out_dir / f"{anim.file_label}_{anim.sprite_id}_{target}px.mov"
+        out_path = out_dir / f"{anim.file_label}_{anim.sprite_id}{range_suffix}_{target}px.mov"
         if out_path.exists() and not messagebox.askyesno(
             APP_TITLE, f"{out_path.name} 已存在，覆盖吗？"
         ):
             return
-        if not self._confirm_disk_space(out_dir, max(500, len(anim.frames) * 25), "导出 MOV"):
+        if not self._confirm_disk_space(out_dir, max(500, frame_count * 25), "导出 MOV"):
             return
 
         self.stop_event = threading.Event()
         self.set_busy(True)
-        self.export_progress.configure(maximum=max(1, len(anim.frames)), value=0)
+        self.export_progress.configure(maximum=max(1, frame_count), value=0)
+        range_label = (
+            f"区段 {start + 1}–{end + 1}（{frame_count} 帧）"
+            if range_enabled else f"{frame_count} 帧"
+        )
         self.log(
-            f"开始导出 MOV：{anim.display_name} · {len(anim.frames)} 帧 · "
+            f"开始导出 MOV：{anim.display_name} · {range_label} · "
             f"{result['fps']:.0f}fps · {target}px → {out_path}"
         )
         crop = playback_crop_for(anim, Path(self.cfg.get("cache_dir")))
@@ -3738,6 +4698,7 @@ class App(tk.Tk):
             Path(self.cfg.get("cache_dir")) / "preview" / "stripped",
             self.stop_event, crop=crop,
             bits_per_mb=int(result.get("bits_per_mb", 3000)),
+            start_index=start, end_index=end,
         )
         self.worker.start()
 
@@ -3794,7 +4755,9 @@ class App(tk.Tk):
         state = "disabled" if busy else "normal"
         for widget in (self.btn_add_swf, self.btn_add_folder, self.btn_batch,
                        self.btn_clear, self.btn_export, self.btn_export_all,
-                       self.btn_export_selected, self.btn_mov, self.btn_psd, self.btn_fla):
+                       self.btn_export_selected, self.btn_mov, self.btn_psd,
+                       self.btn_fla, self.btn_fav_add, self.btn_favorites,
+                       self.btn_asset_pack):
             try:
                 widget.configure(state=state)
             except Exception:
@@ -3808,6 +4771,7 @@ class App(tk.Tk):
             pass
         self.btn_stop.configure(state="normal" if busy else "disabled")
         if not busy:
+            self._update_favorite_button()
             self.refresh_queue_summary()
 
     def on_stop(self) -> None:
@@ -3888,7 +4852,7 @@ class App(tk.Tk):
         self.anim_count_var.set("未加载 SWF")
         self.frame_info_var.set("—")
         self.estimate_var.set("预计尺寸：—")
-        self.preview_label.configure(image="", text="缓存已清空，请重新解包")
+        self.preview_view.set_message("缓存已清空，请重新解包")
         self.preview_photo = None
         self._update_output_hint()
         self.refresh_queue_summary()
@@ -3916,9 +4880,12 @@ class App(tk.Tk):
             "3. 双击队列里的 SWF，在中间选择动画。\n"
             "4. 拖动帧滑块选一帧，或点「▶ 播放」连续预览；\n"
             "   动画帧就绪后点「帧总览」可看缩略图网格，单击跳帧。\n"
+            "   勾选「仅区段」可只循环/导出起止帧；点「☆ 收藏」收集候选帧。\n"
             "   需要确认发光/阴影时点「精确预览（慢）」。\n"
-            "5. 需要工程文件时点「导出 FLA」，用 Animate 打开。\n\n"
-            "输出目录默认为「封面工具/导出」，按宠物名自动分文件夹。",
+            "5. 预览区支持棋盘格、滚轮缩放、拖拽平移和洋葱皮。\n"
+            "6. 队列下方的「批量素材包」可批量导出代表帧和 manifest.json。\n"
+            "7. 需要工程文件时点「导出 FLA」，用 Animate 打开。\n\n"
+            "输出目录默认为资源所在目录下的「导出」，按宠物自动分文件夹。",
         )
 
     def show_about(self) -> None:
@@ -3995,6 +4962,9 @@ class App(tk.Tk):
         elif kind == "playback_error":
             _, anim, message = event
             self._on_playback_error(anim, message)
+        elif kind == "onion":
+            _, token, path, error = event
+            self._on_onion_ready(token, path, error)
         elif kind == "movie_progress":
             _, index, total, name = event
             self.export_progress.configure(maximum=max(1, total), value=index)
@@ -4033,6 +5003,7 @@ class App(tk.Tk):
             self.status_var.set(f"导出 {index + 1}/{total}：{name}")
         elif kind == "export_done":
             _, success, total, canceled = event
+            self._write_pending_manifests()
             self.set_busy(False)
             self.export_progress.configure(value=total)
             self.status_var.set("已停止" if canceled else "导出完成")
@@ -4207,6 +5178,263 @@ class FrameOverviewDialog(tk.Toplevel):
         self.destroy()
 
 
+class AssetPackDialog(tk.Toplevel):
+    """批量素材包参数：范围、动画、代表帧和尺寸。"""
+
+    def __init__(self, app, selected_count: int, current_named: int,
+                 all_named: int, cached_jobs: int, current_total: int = 0,
+                 all_total: int = 0):
+        super().__init__(app)
+        self.app = app
+        self.result: dict | None = None
+        self.title("批量素材包")
+        self.resizable(False, False)
+        self.transient(app)
+        self.grab_set()
+
+        self.scope_var = tk.StringVar(value="current")
+        self.anims_var = tk.StringVar(
+            value="selected" if selected_count else "named"
+        )
+        self.frames_var = tk.StringVar(value="trio")
+        self.size_var = tk.StringVar(value="2048")
+        self.filters_var = tk.BooleanVar(value=False)
+
+        body = ttk.Frame(self, padding=12)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=1)
+
+        ttk.Label(body, text="范围：").grid(row=0, column=0, sticky="w")
+        scope = ttk.Frame(body)
+        scope.grid(row=1, column=0, sticky="w", padx=(16, 0), pady=(2, 6))
+        ttk.Radiobutton(
+            scope, text="当前 SWF", value="current", variable=self.scope_var,
+            command=self._update_summary,
+        ).pack(side="left")
+        ttk.Radiobutton(
+            scope, text=f"队列中已解包的 SWF（{cached_jobs}）",
+            value="all", variable=self.scope_var,
+            command=self._update_summary,
+        ).pack(side="left", padx=(12, 0))
+
+        ttk.Label(body, text="动画：").grid(row=2, column=0, sticky="w")
+        anims = ttk.Frame(body)
+        anims.grid(row=3, column=0, sticky="w", padx=(16, 0), pady=(2, 6))
+        ttk.Radiobutton(
+            anims, text=f"当前选中的动画（{selected_count}）",
+            value="selected", variable=self.anims_var,
+            command=self._update_summary,
+        ).pack(side="left")
+        ttk.Radiobutton(
+            anims, text=f"所有命名动画（{current_named}）",
+            value="named", variable=self.anims_var,
+            command=self._update_summary,
+        ).pack(side="left", padx=(12, 0))
+        ttk.Radiobutton(
+            anims, text="所有动画（含未命名）",
+            value="all", variable=self.anims_var,
+            command=self._update_summary,
+        ).pack(side="left", padx=(12, 0))
+
+        ttk.Label(body, text="每个动画导出的帧：").grid(
+            row=4, column=0, sticky="w"
+        )
+        frames = ttk.Frame(body)
+        frames.grid(row=5, column=0, sticky="w", padx=(16, 0), pady=(2, 6))
+        ttk.Radiobutton(
+            frames, text="首帧", value="first", variable=self.frames_var,
+            command=self._update_summary,
+        ).pack(side="left")
+        ttk.Radiobutton(
+            frames, text="首帧 + 中间帧 + 末帧", value="trio",
+            variable=self.frames_var, command=self._update_summary,
+        ).pack(side="left", padx=(12, 0))
+
+        ttk.Label(body, text="最长边：").grid(row=6, column=0, sticky="w")
+        size = ttk.Frame(body)
+        size.grid(row=7, column=0, sticky="w", padx=(16, 0), pady=(2, 6))
+        ttk.Combobox(
+            size, textvariable=self.size_var, width=10, state="readonly",
+            values=("1024", "1536", "2048", "3072", "4096"),
+        ).pack(side="left")
+        ttk.Checkbutton(
+            size, text="保留滤镜（慢）", variable=self.filters_var,
+        ).pack(side="left", padx=(12, 0))
+
+        self.summary_var = tk.StringVar()
+        ttk.Label(
+            body, textvariable=self.summary_var, foreground="#555",
+            justify="left", wraplength=560,
+        ).grid(row=8, column=0, sticky="w", pady=(6, 0))
+
+        buttons = ttk.Frame(body)
+        buttons.grid(row=9, column=0, sticky="ew", pady=(10, 0))
+        ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="开始导出", command=self._ok).pack(
+            side="right", padx=6
+        )
+
+        self.selected_count = selected_count
+        self.current_named = current_named
+        self.all_named = all_named
+        self.cached_jobs = cached_jobs
+        self.current_total = current_total or current_named
+        self.all_total = all_total or all_named
+        self._update_summary()
+
+    def _estimate_anims(self) -> int:
+        if self.scope_var.get() == "current":
+            if self.anims_var.get() == "selected":
+                return self.selected_count
+            if self.anims_var.get() == "named":
+                return self.current_named
+            return self.current_total
+        if self.anims_var.get() == "all":
+            return self.all_total
+        return self.all_named
+
+    def _update_summary(self) -> None:
+        if (self.scope_var.get() == "all"
+                and self.anims_var.get() == "selected"):
+            self.anims_var.set("named")
+        anims = self._estimate_anims()
+        per_anim = 3 if self.frames_var.get() == "trio" else 1
+        total = max(0, anims * per_anim)
+        if self.scope_var.get() == "current":
+            out_text = str(self.app._export_out_dir() / "素材包")
+        else:
+            out_text = "各资源的「导出/素材包」目录"
+        self.summary_var.set(
+            f"约 {anims} 个动画，预计最多 {total} 张 PNG。\n"
+            f"输出：{out_text}\n"
+            "每个素材包目录会生成 manifest.json 清单。"
+        )
+
+    def _ok(self) -> None:
+        if (self.scope_var.get() == "current"
+                and self.anims_var.get() == "selected"
+                and self.selected_count == 0):
+            messagebox.showinfo("批量素材包", "当前没有多选动画，请先在列表里选择，或改成「所有命名动画」。", parent=self)
+            return
+        self.result = {
+            "scope": self.scope_var.get(),
+            "anims": self.anims_var.get(),
+            "frames": self.frames_var.get(),
+            "target": int(self.size_var.get()),
+            "use_filters": bool(self.filters_var.get()),
+        }
+        self.destroy()
+
+
+class FavoritesDialog(tk.Toplevel):
+    """收藏帧列表：跳转、移除或一次性导出。"""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.records: dict[str, dict] = {}
+        self.title(f"收藏夹 · {len(app.favorites)} 帧")
+        self.geometry("1040x640")
+        self.minsize(840, 480)
+        self.transient(app)
+        self.grab_set()
+
+        header = ttk.Frame(self, padding=(10, 8))
+        header.pack(fill="x")
+        ttk.Label(
+            header, text="单击选中 · 双击跳转；导出的收藏帧会放在各资源的「收藏帧」目录。",
+            foreground="#666",
+        ).pack(side="left")
+
+        body = ttk.Frame(self, padding=(10, 0, 10, 8))
+        body.pack(fill="both", expand=True)
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+        self.tree = ttk.Treeview(
+            body, columns=("anim", "frame", "pet", "file"),
+            show="headings", selectmode="extended",
+        )
+        for key, text, width in (
+            ("anim", "动画", 180),
+            ("frame", "帧", 60),
+            ("pet", "资源", 180),
+            ("file", "缓存文件", 420),
+        ):
+            self.tree.heading(key, text=text)
+            self.tree.column(key, width=width, anchor="w",
+                             stretch=(key in ("anim", "pet", "file")))
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        ysb = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
+        ysb.grid(row=0, column=1, sticky="ns")
+        self.tree.configure(yscrollcommand=ysb.set)
+        self.tree.bind("<Double-1>", lambda _e: self._jump())
+
+        buttons = ttk.Frame(self, padding=(10, 0, 10, 10))
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="关闭", command=self.destroy).pack(side="right")
+        ttk.Button(
+            buttons, text="导出全部收藏帧", command=self._export_all,
+        ).pack(side="right", padx=6)
+        ttk.Button(buttons, text="移除选中", command=self._remove).pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(buttons, text="跳到选中帧", command=self._jump).pack(side="left")
+        self.refresh()
+
+    def refresh(self) -> None:
+        self.tree.delete(*self.tree.get_children())
+        self.records = {}
+        for i, record in enumerate(self.app.favorites):
+            iid = str(i)
+            swwf = Path(str(record.get("swf", "")))
+            pet = swwf.parent.name or swwf.stem
+            display = str(record.get("display", "")) or Path(
+                str(record.get("anim", ""))
+            ).name
+            self.tree.insert(
+                "", "end", iid=iid,
+                values=(
+                    display,
+                    record.get("frame_no", ""),
+                    pet,
+                    Path(str(record.get("anim", ""))) / str(record.get("frame", "")),
+                ),
+            )
+            self.records[iid] = record
+        self.title(f"收藏夹 · {len(self.app.favorites)} 帧")
+
+    def _selected_records(self) -> list[dict]:
+        return [
+            self.records[iid] for iid in self.tree.selection()
+            if iid in self.records
+        ]
+
+    def _jump(self) -> None:
+        records = self._selected_records()
+        if not records:
+            return
+        if len(records) > 1:
+            messagebox.showinfo("收藏夹", "跳转只能选一个收藏帧。", parent=self)
+            return
+        if self.app.jump_to_favorite(records[0]):
+            self.destroy()
+
+    def _remove(self) -> None:
+        records = self._selected_records()
+        if not records:
+            return
+        if not messagebox.askyesno(
+            "收藏夹", f"移除 {len(records)} 个收藏记录？", parent=self
+        ):
+            return
+        self.app.remove_favorites(records)
+        self.refresh()
+
+    def _export_all(self) -> None:
+        self.app.export_favorites()
+        self.destroy()
+
+
 class PsdDialog(tk.Toplevel):
     """当前帧导出多图层 PSD 的参数窗口。"""
 
@@ -4280,11 +5508,13 @@ class MovDialog(tk.Toplevel):
         ("高画质", 6000),
     )
 
-    def __init__(self, app, anim: SpriteAnimation, out_dir: Path, default_fps: float):
+    def __init__(self, app, anim: SpriteAnimation, out_dir: Path,
+                 default_fps: float, frame_range: tuple[int, int] | None = None):
         super().__init__(app)
         self.app = app
         self.anim = anim
         self.out_dir = Path(out_dir)
+        self.frame_range = frame_range
         self.result: dict | None = None
         self.title("导出 MOV")
         self.resizable(False, False)
@@ -4336,9 +5566,21 @@ class MovDialog(tk.Toplevel):
             body, text="保留滤镜（慢，但保留发光/阴影）", variable=self.filters_var,
         ).grid(row=5, column=1, columnspan=2, sticky="w", pady=(6, 0))
 
+        if frame_range is not None:
+            start, end = frame_range
+            frame_count = end - start + 1
+            range_text = (
+                f"导出区段第 {start + 1}–{end + 1} 帧（{frame_count} 帧），"
+                f"时长约 {frame_count / max(1.0, default_fps):.1f} 秒；"
+            )
+        else:
+            frame_count = len(anim.frames)
+            range_text = (
+                f"帧数 {frame_count}，时长约 "
+                f"{frame_count / max(1.0, default_fps):.1f} 秒；"
+            )
         ttk.Label(
-            body, text="帧数 %d，时长约 %.1f 秒；所有帧使用同一舞台画布，不会抖。"
-            % (len(anim.frames), len(anim.frames) / max(1.0, default_fps)),
+            body, text=range_text + "所有帧使用同一舞台画布，不会抖。",
             foreground="#666",
         ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
 

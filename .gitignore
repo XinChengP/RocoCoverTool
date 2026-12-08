@@ -5,6 +5,7 @@ __pycache__/
 
 # Runtime data
 config.json
+favorites.json
 cache/
 导出/
 
