@@ -51,7 +51,7 @@ from tkinter.scrolledtext import ScrolledText
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.2"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 CACHE_DIR = BASE_DIR / "cache"
@@ -1405,6 +1405,23 @@ class Toolchain:
             box = (0.0, 0.0, float(cw), float(ch))
         return self.render_box(svg, out_png, box, max_px)
 
+    def scale_preview_png(self, src: Path, out_png: Path,
+                          width: int, height: int) -> tuple[bool, str]:
+        """为预览生成指定显示尺寸的 PNG（保持 alpha）。"""
+        if not self.magick_ok:
+            return False, "未配置 ImageMagick（magick.exe）"
+        out_png = Path(out_png)
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            self.magick, "-background", "none", str(src),
+            "-filter", "Lanczos", "-resize", f"{width}x{height}!",
+            "-depth", "8", str(out_png),
+        ]
+        code, out, err = self.run_capture(cmd, timeout=120)
+        if code != 0 or not out_png.is_file() or out_png.stat().st_size == 0:
+            return False, (err or out or "预览缩放失败").splitlines()[0][:300]
+        return True, "OK"
+
     def make_onion_png(self, src: Path, out_png: Path,
                        opacity: float = 0.35) -> tuple[bool, str]:
         """把播放帧做成半透明蓝色残影，用于洋葱皮对比。"""
@@ -2559,15 +2576,25 @@ class PreviewView(tk.Canvas):
     CHECKER_DARK = "#2a2a2a"
     CHECKER_SIZE = 18
 
-    def __init__(self, master, on_zoom=None):
+    def __init__(self, master, on_zoom=None, on_zoom_start=None,
+                 scale_image=None):
         super().__init__(master, bg="#242424", highlightthickness=0)
         self.photo: tk.PhotoImage | None = None
         self.onion_photo: tk.PhotoImage | None = None
+        self.photo_path: Path | None = None
+        self.onion_path: Path | None = None
+        self.fast_scale = False
+        self._display_photo: tk.PhotoImage | None = None
+        self._display_onion: tk.PhotoImage | None = None
+        self._tk_cache: dict[tuple, tk.PhotoImage] = {}
+        self._tk_order: list[tuple] = []
         self.zoom = 1.0
         self.pan_x = 0.0
         self.pan_y = 0.0
         self.show_checker = True
         self.on_zoom = on_zoom
+        self.on_zoom_start = on_zoom_start
+        self.scale_image = scale_image
         self._checker_key = None
         self._drag_start = None
         self._pointer = None
@@ -2596,8 +2623,14 @@ class PreviewView(tk.Canvas):
     def set_message(self, text: str) -> None:
         old_photo = self.photo
         old_onion = self.onion_photo
+        old_display = self._display_photo
+        old_display_onion = self._display_onion
         self.photo = None
         self.onion_photo = None
+        self.photo_path = None
+        self.onion_path = None
+        self._display_photo = None
+        self._display_onion = None
         self.itemconfigure(self._image_item, image="", state="hidden")
         self.itemconfigure(self._onion_item, image="", state="hidden")
         self.itemconfigure(
@@ -2605,16 +2638,21 @@ class PreviewView(tk.Canvas):
         )
         self._redraw()
         self._notify_zoom()
-        del old_photo, old_onion
+        del old_photo, old_onion, old_display, old_display_onion
 
-    def set_photo(self, photo: tk.PhotoImage, reset: bool = False) -> None:
+    def set_photo(self, photo: tk.PhotoImage, reset: bool = False,
+                  source_path: Path | None = None,
+                  fast: bool = False) -> None:
         old_photo = self.photo
+        old_display = self._display_photo
         old_size = (
             (old_photo.width(), old_photo.height())
             if old_photo is not None else None
         )
         new_size = (photo.width(), photo.height())
         self.photo = photo
+        self.photo_path = Path(source_path) if source_path else None
+        self.fast_scale = bool(fast)
         if reset:
             self.zoom = 1.0
             self.pan_x = 0.0
@@ -2623,15 +2661,20 @@ class PreviewView(tk.Canvas):
         self._redraw()
         if reset or old_size != new_size:
             self._notify_zoom()
-        del old_photo
+        del old_photo, old_display
 
-    def set_onion(self, photo: tk.PhotoImage | None) -> None:
+    def set_onion(self, photo: tk.PhotoImage | None,
+                  source_path: Path | None = None,
+                  fast: bool = False) -> None:
         old_onion = self.onion_photo
+        old_display = self._display_onion
         self.onion_photo = photo
+        self.onion_path = Path(source_path) if source_path else None
         if photo is None:
+            self._display_onion = None
             self.itemconfigure(self._onion_item, image="", state="hidden")
         self._redraw()
-        del old_onion
+        del old_onion, old_display
 
     def set_checker(self, enabled: bool) -> None:
         self.show_checker = bool(enabled)
@@ -2650,6 +2693,7 @@ class PreviewView(tk.Canvas):
     def actual_size(self) -> None:
         if self.photo is None:
             return
+        self._notify_zoom_start()
         fit = self._fit_scale()
         if fit <= 0:
             return
@@ -2684,29 +2728,55 @@ class PreviewView(tk.Canvas):
                 anchor_y: float | None = None) -> None:
         if self.photo is None:
             return
+        self._notify_zoom_start()
         fit = self._fit_scale()
-        old_scale = fit * self.zoom
-        new_zoom = max(0.2, min(8.0, self.zoom * factor))
-        if old_scale > 0 and anchor_x is not None and anchor_y is not None:
-            width = max(1, self.winfo_width())
-            height = max(1, self.winfo_height())
+        iw = max(1, self.photo.width())
+        old_scale = (
+            self._display_photo.width() / iw
+            if self._display_photo is not None else fit * self.zoom
+        )
+        width = max(1, self.winfo_width())
+        height = max(1, self.winfo_height())
+        image_x = image_y = 0.0
+        if (old_scale > 0 and anchor_x is not None and anchor_y is not None):
             image_x = (anchor_x - width / 2 - self.pan_x) / old_scale
             image_y = (anchor_y - height / 2 - self.pan_y) / old_scale
-            new_scale = fit * new_zoom
+        self.zoom = max(0.2, min(8.0, self.zoom * factor))
+        self._redraw()
+        # 以实际显示尺寸回算 pan：ImageMagick 精确缩放和 Tk 近似缩放
+        # 都能保证鼠标下的图像点不移动。
+        if (anchor_x is not None and anchor_y is not None
+                and self._display_photo is not None):
+            new_scale = self._display_photo.width() / iw
             self.pan_x = anchor_x - width / 2 - image_x * new_scale
             self.pan_y = anchor_y - height / 2 - image_y * new_scale
-        self.zoom = new_zoom
-        self._redraw()
+            draw_w = max(1, self._display_photo.width())
+            draw_h = max(1, self._display_photo.height())
+            x = round(width / 2 + self.pan_x - draw_w / 2)
+            y = round(height / 2 + self.pan_y - draw_h / 2)
+            self.coords(self._image_item, x, y)
+            self.coords(self._onion_item, x, y)
         self._notify_zoom()
 
     def zoom_percent(self) -> int | None:
         if self.photo is None:
             return None
+        if self._display_photo is not None:
+            return max(
+                1,
+                int(round(
+                    self._display_photo.width() / max(1, self.photo.width()) * 100
+                )),
+            )
         return max(1, int(round(self._fit_scale() * self.zoom * 100)))
 
     def _notify_zoom(self) -> None:
         if self.on_zoom is not None:
             self.on_zoom(self.zoom_percent())
+
+    def _notify_zoom_start(self) -> None:
+        if self.on_zoom_start is not None:
+            self.on_zoom_start()
 
     def _on_configure(self, _event=None) -> None:
         self._redraw()
@@ -2720,6 +2790,75 @@ class PreviewView(tk.Canvas):
         iw = max(1, self.photo.width())
         ih = max(1, self.photo.height())
         return min(1.0, available_w / iw, available_h / ih)
+
+    def _tk_scale(self, photo: tk.PhotoImage, target_w: int,
+                  target_h: int) -> tk.PhotoImage:
+        """播放时用 Tk 自带 zoom/subsample 快速缩放，避免每帧起进程。"""
+        iw = max(1, photo.width())
+        scale = target_w / iw
+        if abs(scale - 1.0) < 0.01:
+            return photo
+        best = None
+        if scale >= 1.0:
+            for q in range(1, 5):
+                p = max(q, int(round(scale * q)))
+                if p > 8:
+                    continue
+                error = abs(p / q - scale)
+                if best is None or error < best[0]:
+                    best = (error, p, q)
+        else:
+            limit = 10 if scale >= 0.5 else 20
+            for q in range(2, limit + 1):
+                p = max(1, int(round(scale * q)))
+                if p >= q or p > 8:
+                    continue
+                error = abs(p / q - scale)
+                if best is None or error < best[0]:
+                    best = (error, p, q)
+        if best is None:
+            return photo
+        _, p, q = best
+        if p == q:
+            return photo
+        return photo.zoom(p).subsample(q)
+
+    def _scaled_photo(self, photo: tk.PhotoImage,
+                      source_path: Path | None,
+                      target_w: int, target_h: int,
+                      fast: bool) -> tk.PhotoImage:
+        if target_w == photo.width() and target_h == photo.height():
+            return photo
+        # 高倍放大时 ImageMagick 起进程会明显卡顿，改用 Tk 快速缩放；
+        # 预览源本身只有几百像素，高倍下画质差异很小。
+        if max(target_w, target_h) > 1600:
+            key = (
+                str(source_path) if source_path is not None else id(photo),
+                target_w, target_h,
+            )
+            cached = self._tk_cache.get(key)
+            if cached is not None:
+                try:
+                    self._tk_order.remove(key)
+                except ValueError:
+                    pass
+                self._tk_order.append(key)
+                return cached
+            scaled = self._tk_scale(photo, target_w, target_h)
+            self._tk_cache[key] = scaled
+            self._tk_order.append(key)
+            while len(self._tk_order) > 4:
+                old = self._tk_order.pop(0)
+                self._tk_cache.pop(old, None)
+            return scaled
+        if not fast and self.scale_image is not None and source_path is not None:
+            try:
+                scaled = self.scale_image(source_path, target_w, target_h)
+            except Exception:
+                scaled = None
+            if scaled is not None:
+                return scaled
+        return self._tk_scale(photo, target_w, target_h)
 
     def _draw_checker(self, enabled: bool) -> None:
         width = max(1, self.winfo_width())
@@ -2747,35 +2886,59 @@ class PreviewView(tk.Canvas):
         width = max(1, self.winfo_width())
         height = max(1, self.winfo_height())
         if self.photo is None:
+            old_display = self._display_photo
+            old_display_onion = self._display_onion
+            self._display_photo = None
+            self._display_onion = None
             self._draw_checker(False)
             self.itemconfigure(self._image_item, image="", state="hidden")
             self.itemconfigure(self._onion_item, image="", state="hidden")
             self.coords(self._text_item, width / 2, height / 2)
             self.itemconfigure(self._text_item, state="normal")
+            del old_display, old_display_onion
             return
 
         self._draw_checker(self.show_checker)
         fit = self._fit_scale()
         scale = fit * self.zoom
         iw, ih = self.photo.width(), self.photo.height()
-        draw_w = max(1, int(round(iw * scale)))
-        draw_h = max(1, int(round(ih * scale)))
+        target_w = max(1, int(round(iw * scale)))
+        target_h = max(1, int(round(ih * scale)))
+        old_display = self._display_photo
+        display = self._scaled_photo(
+            self.photo, self.photo_path, target_w, target_h, self.fast_scale
+        )
+        self._display_photo = display
+        draw_w = max(1, display.width())
+        draw_h = max(1, display.height())
         cx = width / 2 + self.pan_x
         cy = height / 2 + self.pan_y
         x = round(cx - draw_w / 2)
         y = round(cy - draw_h / 2)
         self.coords(self._image_item, x, y)
         self.coords(self._onion_item, x, y)
-        self.itemconfigure(self._image_item, image=self.photo, state="normal")
+        self.itemconfigure(self._image_item, image=display, state="normal")
+
+        old_display_onion = self._display_onion
         if self.onion_photo is not None:
+            oiw, oih = self.onion_photo.width(), self.onion_photo.height()
+            onion_target_w = max(1, int(round(oiw * scale)))
+            onion_target_h = max(1, int(round(oih * scale)))
+            onion_display = self._scaled_photo(
+                self.onion_photo, self.onion_path,
+                onion_target_w, onion_target_h, self.fast_scale,
+            )
+            self._display_onion = onion_display
             self.itemconfigure(
-                self._onion_item, image=self.onion_photo, state="normal"
+                self._onion_item, image=onion_display, state="normal"
             )
         else:
+            self._display_onion = None
             self.itemconfigure(self._onion_item, image="", state="hidden")
         self.itemconfigure(self._text_item, state="hidden")
         self.tag_raise(self._onion_item)
         self.tag_raise(self._image_item)
+        del old_display, old_display_onion
 
     def _start_pan(self, event) -> None:
         if self.photo is not None:
@@ -2833,6 +2996,8 @@ class App(tk.Tk):
         self.current_frame_index = 0
         self.current_native = (0, 0)
         self.frame_overview = None
+        self.preview_scale_cache: dict[tuple, tk.PhotoImage] = {}
+        self.preview_scale_order: list[tuple] = []
         self.favorites_path = BASE_DIR / "favorites.json"
         self.favorites: list[dict] = self._load_favorites()
 
@@ -3190,7 +3355,11 @@ class App(tk.Tk):
         preview_box.grid(row=0, column=0, sticky="nsew")
         preview_box.grid_propagate(False)
         self.zoom_text_var = tk.StringVar(value="—")
-        self.preview_view = PreviewView(preview_box, on_zoom=self._on_preview_zoom)
+        self.preview_view = PreviewView(
+            preview_box, on_zoom=self._on_preview_zoom,
+            on_zoom_start=self._on_preview_zoom_start,
+            scale_image=self._scale_preview_image,
+        )
         self.preview_view.pack(fill="both", expand=True)
 
         zoom_bar = tk.Frame(preview_box, bg="#1d1d1d", bd=0)
@@ -3902,7 +4071,9 @@ class App(tk.Tk):
             self.status_var.set("预览失败")
             return
         self.preview_photo = image
-        self.preview_view.set_photo(image)
+        self.preview_view.set_photo(
+            image, source_path=Path(path), fast=False
+        )
         self.current_native = native
         if kind == "exact":
             self.preview_exact_seq = seq
@@ -4039,7 +4210,13 @@ class App(tk.Tk):
             return
         image = self.play_frames[index]
         self.preview_photo = image
-        self.preview_view.set_photo(image)
+        source = (
+            Path(self.play_paths[index])
+            if index < len(self.play_paths) else None
+        )
+        self.preview_view.set_photo(
+            image, source_path=source, fast=self.playing
+        )
 
     def toggle_play(self) -> None:
         if self.current_anim is None:
@@ -4056,6 +4233,11 @@ class App(tk.Tk):
     def start_playback(self) -> None:
         if not self.play_frames:
             return
+        if (abs(self.preview_view.zoom - 1.0) > 0.01
+                or abs(self.preview_view.pan_x) > 0.5
+                or abs(self.preview_view.pan_y) > 0.5):
+            self.preview_view.fit_to_window()
+            self.log("播放已恢复适应视图")
         if self.range_enabled_var.get():
             start, end = self._range()
             if not (start <= self.current_frame_index <= end):
@@ -4083,6 +4265,7 @@ class App(tk.Tk):
         self._play_after = None
         if not self.playing or not self.play_frames:
             return
+        tick_started = time.time()
         if self.range_enabled_var.get():
             start, end = self._range()
             current = self.current_frame_index
@@ -4103,7 +4286,9 @@ class App(tk.Tk):
             next_index = (self.current_frame_index + 1) % count
         self._set_frame_index(next_index, preview=False)
         self._show_play_frame(next_index)
-        self._play_after = self.after(self.play_interval, self._play_tick)
+        elapsed_ms = int((time.time() - tick_started) * 1000)
+        delay = max(1, self.play_interval - elapsed_ms)
+        self._play_after = self.after(delay, self._play_tick)
 
     def pause_playback(self, update_preview: bool = True) -> None:
         was_playing = self.playing
@@ -4488,6 +4673,47 @@ class App(tk.Tk):
         except Exception:
             pass
 
+    def _on_preview_zoom_start(self) -> None:
+        if self.playing:
+            self.pause_playback(update_preview=False)
+            self.preview_view.fast_scale = False
+            self.status_var.set("已暂停（缩放查看）")
+
+    def _scale_preview_image(self, src: Path, width: int,
+                             height: int) -> tk.PhotoImage | None:
+        if not self.tool.magick_ok:
+            return None
+        try:
+            src = Path(src)
+            stat = src.stat()
+            cache_key = (str(src), stat.st_mtime_ns, width, height)
+            cached = self.preview_scale_cache.get(cache_key)
+            if cached is not None:
+                try:
+                    self.preview_scale_order.remove(cache_key)
+                except ValueError:
+                    pass
+                self.preview_scale_order.append(cache_key)
+                return cached
+            digest = hashlib.md5(
+                f"v1|{src}|{stat.st_mtime_ns}|{stat.st_size}|"
+                f"{width}|{height}".encode("utf-8")
+            ).hexdigest()[:16]
+            out = Path(self.cfg.get("cache_dir")) / "preview" / "zoom" / f"{digest}.png"
+            if not out.is_file() or out.stat().st_size == 0:
+                ok, _ = self.tool.scale_preview_png(src, out, width, height)
+                if not ok:
+                    return None
+            image = tk.PhotoImage(file=str(out))
+            self.preview_scale_cache[cache_key] = image
+            self.preview_scale_order.append(cache_key)
+            while len(self.preview_scale_order) > 3:
+                old = self.preview_scale_order.pop(0)
+                self.preview_scale_cache.pop(old, None)
+            return image
+        except Exception:
+            return None
+
     def _on_checker(self) -> None:
         self.preview_view.set_checker(bool(self.checker_var.get()))
 
@@ -4562,7 +4788,9 @@ class App(tk.Tk):
             self.log(f"洋葱皮加载失败：{exc}")
             return
         self.onion_photo = image
-        self.preview_view.set_onion(image)
+        self.preview_view.set_onion(
+            image, source_path=Path(path), fast=False
+        )
         if self.status_var.get() == "洋葱皮生成中…":
             self.status_var.set("洋葱皮已显示")
 
