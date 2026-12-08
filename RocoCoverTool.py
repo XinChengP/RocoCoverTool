@@ -480,6 +480,7 @@ def render_frame_layers(frame_svg: Path, layers: list[FrameLayer], tool,
         dims = (max(1, int(round(bw * crop_scale))),
                 max(1, int(round(bh * crop_scale))))
 
+    variants: list[tuple[Path, FrameLayer]] = []
     try:
         for i, layer in enumerate(layers):
             if stop_event.is_set():
@@ -494,30 +495,53 @@ def render_frame_layers(frame_svg: Path, layers: list[FrameLayer], tool,
             ET.register_namespace("", SVG_NS)
             variant = out_dir / f"layer_{i:03d}.svg"
             variant.write_bytes(ET.tostring(root, encoding="utf-8", xml_declaration=True))
-            render_svg = variant
-            if not use_filters:
-                render_svg = make_stripped_svg(variant, strip_dir)
-            out_png = out_dir / f"layer_{i:03d}.png"
-            if crop and crop_scale is not None:
-                bx, by, bw, bh = crop
-                percent = crop_scale * 100.0
-                crop_x = max(0, int(round(bx * crop_scale)))
-                crop_y = max(0, int(round(by * crop_scale)))
-                ok, msg = tool.render_playback_frame(
-                    render_svg, out_png, percent, dims[0], dims[1], crop_x, crop_y
-                )
-                d = dims
-            else:
-                ok, d, msg = tool.render_export(render_svg, out_png, target, trim=False)
-            if not ok:
-                return False, results, dims, f"{layer.name}: {msg}"
-            dims = dims or d
-            results.append((out_png, layer.name))
-            if on_progress:
-                on_progress(i + 1, len(layers), layer.name)
+            variants.append((variant, layer))
+        if not use_filters:
+            variants = [(make_stripped_svg(v, strip_dir), layer) for v, layer in variants]
     finally:
         ET.register_namespace("", XFL_NS)
-    return True, results, dims, ""
+
+    results: list[tuple[Path, str] | None] = [None] * len(variants)
+    done = 0
+    workers = 2 if use_filters else 4
+
+    def render_one(i: int):
+        variant, layer = variants[i]
+        out_png = out_dir / f"layer_{i:03d}.png"
+        if crop and crop_scale is not None:
+            bx, by, bw, bh = crop
+            percent = crop_scale * 100.0
+            crop_x = max(0, int(round(bx * crop_scale)))
+            crop_y = max(0, int(round(by * crop_scale)))
+            ok, msg = tool.render_playback_frame(
+                variant, out_png, percent, dims[0], dims[1], crop_x, crop_y
+            )
+            return ok, dims, msg
+        return tool.render_export(variant, out_png, target, trim=False)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(render_one, i): i for i in range(len(variants))}
+        for future in as_completed(futures):
+            if stop_event.is_set():
+                for pending in futures:
+                    pending.cancel()
+                return False, [r for r in results if r], dims, "已取消"
+            i = futures[future]
+            try:
+                ok, d, msg = future.result()
+            except Exception as exc:
+                ok, d, msg = False, (0, 0), str(exc)
+            if not ok:
+                for pending in futures:
+                    pending.cancel()
+                return False, [r for r in results if r], dims, f"{variants[i][1].name}: {msg}"
+            dims = dims or d
+            results[i] = (out_dir / f"layer_{i:03d}.png", variants[i][1].name)
+            done += 1
+            if on_progress:
+                on_progress(done, len(variants), variants[i][1].name)
+
+    return True, [r for r in results if r], dims, ""
 
 
 def assemble_layered_psd(layers: list[tuple[Path, str]], out_psd: Path,
@@ -1183,24 +1207,87 @@ class Toolchain:
                 return max(1, int(numbers[0])), max(1, int(numbers[1]))
         return self._svg_canvas_size(svg)
 
+    def native_bbox(self, svg: Path) -> tuple[float, float, float, float] | None:
+        """96dpi 下画面内容的包围盒（x,y,w,h），包含滤镜范围。"""
+        if not self.magick_ok:
+            return None
+        code, out, err = self.run_capture([
+            self.magick, "-background", "none", str(svg),
+            "-trim", "-format", "%w %h %X %Y", "info:",
+        ], timeout=90)
+        if code != 0 or not out:
+            return None
+        match = re.search(r"([0-9.]+)\s+([0-9.]+)\s+([+-]?[0-9.]+)\s+([+-]?[0-9.]+)", out)
+        if not match:
+            return None
+        w, h, x, y = (float(v) for v in match.groups())
+        if w <= 0 or h <= 0:
+            return None
+        return x, y, w, h
+
+    def render_box(self, svg: Path, out_png: Path,
+                   box: tuple[float, float, float, float], target: int,
+                   trim: bool = False) -> tuple[bool, str]:
+        """用 SVG viewBox 精确渲染指定区域，避免“先栅格化再放大”导致模糊。"""
+        if not self.magick_ok:
+            return False, "未配置 ImageMagick（magick.exe）"
+        x, y, w, h = box
+        if w <= 0 or h <= 0:
+            return False, "渲染区域无效"
+        out_png = Path(out_png)
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        target = max(MIN_TARGET, min(MAX_TARGET, int(target)))
+        density = 96.0 * target / max(w, h)
+
+        try:
+            text = svg.read_text(encoding="utf-8", errors="ignore")
+            svg_start = text.find("<svg")
+            if svg_start < 0:
+                return False, "SVG 根标签无效"
+            end = text.find(">", svg_start)
+            if end <= svg_start:
+                return False, "SVG 根标签无效"
+            prefix = text[:svg_start]
+            root = text[svg_start:end]
+            tail = text[end + 1:]
+            root = re.sub(r'width="[^"]*"', f'width="{w:.4f}px"', root, count=1)
+            root = re.sub(r'height="[^"]*"', f'height="{h:.4f}px"', root, count=1)
+            root = re.sub(r'viewBox="[^"]*"', "", root)
+            root = root.rstrip() + f' viewBox="{x:.4f} {y:.4f} {w:.4f} {h:.4f}"'
+            payload = (prefix + root + ">" + tail).encode("utf-8")
+            fd, tmp_name = tempfile.mkstemp(prefix=".roco_box_", suffix=".svg", dir=str(out_png.parent))
+            os.close(fd)
+            tmp = Path(tmp_name)
+            tmp.write_bytes(payload)
+        except Exception as exc:
+            return False, str(exc)
+
+        try:
+            cmd = [
+                self.magick, "-background", "none",
+                "-density", f"{density:.4f}",
+                str(tmp),
+                "-resize", f"{target}x{target}",
+                "-depth", "8", str(out_png),
+            ]
+            code, out, err = self.run_capture(cmd, timeout=600)
+            if code != 0 or not out_png.exists() or out_png.stat().st_size == 0:
+                return False, (err or out or "渲染失败").splitlines()[0][:300]
+            return True, "OK"
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
     def render_preview(self, svg: Path, out_png: Path, max_px: int = 480) -> tuple[bool, str]:
         if not self.magick_ok:
             return False, "未配置 ImageMagick（magick.exe）"
-        out_png = Path(out_png)
-        out_png.parent.mkdir(parents=True, exist_ok=True)
-        cmd = [
-            self.magick,
-            "-background", "none",
-            str(svg),
-            "-trim", "+repage",
-            "-resize", f"{max_px}x{max_px}",
-            "-depth", "8",
-            str(out_png),
-        ]
-        code, out, err = self.run_capture(cmd, timeout=90)
-        if code != 0 or not out_png.exists() or out_png.stat().st_size == 0:
-            return False, (err or out or "渲染失败").splitlines()[0][:300]
-        return True, "OK"
+        box = self.native_bbox(svg)
+        if box is None:
+            cw, ch = self._svg_canvas_size(svg)
+            box = (0.0, 0.0, float(cw), float(ch))
+        return self.render_box(svg, out_png, box, max_px)
 
     def trim_bbox(self, svg: Path, work_px: int = 200) -> tuple[int, int, int, int] | None:
         """在低分辨率下取得画面内容包围盒（返回 宽,高,x,y，单位是渲染像素）。"""
@@ -1230,24 +1317,14 @@ class Toolchain:
         """按固定裁剪窗口渲染播放帧，保证所有帧尺寸/位置一致。"""
         if not self.magick_ok:
             return False, "未配置 ImageMagick（magick.exe）"
-        out_png = Path(out_png)
-        out_png.parent.mkdir(parents=True, exist_ok=True)
-        cmd = [
-            self.magick,
-            "-background", "none",
-            str(svg),
-            "-resize", f"{percent:.4f}%",
-            "-crop", f"{crop_w}x{crop_h}+{crop_x}+{crop_y}",
-            "+repage",
-            "-background", "none",
-            "-extent", f"{crop_w}x{crop_h}",
-            "-depth", "8",
-            str(out_png),
-        ]
-        code, out, err = self.run_capture(cmd, timeout=120)
-        if code != 0 or not out_png.exists() or out_png.stat().st_size == 0:
-            return False, (err or out or "渲染失败").splitlines()[0][:300]
-        return True, "OK"
+        scale = max(0.0001, percent / 100.0)
+        bbox = (
+            crop_x / scale,
+            crop_y / scale,
+            crop_w / scale,
+            crop_h / scale,
+        )
+        return self.render_box(svg, out_png, bbox, max(crop_w, crop_h))
 
     def render_export(self, svg: Path, out_png: Path, target: int,
                       trim: bool = True) -> tuple[bool, tuple[int, int], str]:
@@ -1255,28 +1332,19 @@ class Toolchain:
             return False, (0, 0), "未配置 ImageMagick（magick.exe）"
 
         target = max(MIN_TARGET, min(MAX_TARGET, int(target)))
-        native_w, native_h = self.native_size(svg, trim=trim)
-        long_edge = max(native_w, native_h)
-        if long_edge <= 0:
-            return False, (0, 0), "无法读取画面尺寸"
-        percent = target / long_edge * 100.0
+        if trim:
+            box = self.native_bbox(svg)
+            if box is None:
+                cw, ch = self._svg_canvas_size(svg)
+                box = (0.0, 0.0, float(cw), float(ch))
+        else:
+            cw, ch = self._svg_canvas_size(svg)
+            box = (0.0, 0.0, float(cw), float(ch))
 
         out_png = Path(out_png)
-        out_png.parent.mkdir(parents=True, exist_ok=True)
-        cmd = [
-            self.magick,
-            "-background", "none",
-            str(svg),
-            "-resize", f"{percent:.4f}%",
-        ]
-        if trim:
-            cmd += ["-trim", "+repage"]
-        cmd += ["-resize", f"{target}x{target}"]
-        cmd += ["-depth", "8", str(out_png)]
-
-        code, out, err = self.run_capture(cmd, timeout=600)
-        if code != 0 or not out_png.exists() or out_png.stat().st_size == 0:
-            return False, (0, 0), (err or out or "导出失败").splitlines()[0][:300]
+        ok, msg = self.render_box(svg, out_png, box, target, trim=trim)
+        if not ok:
+            return False, (0, 0), msg
 
         code2, dims, err2 = self.run_capture(
             [self.magick, "identify", "-format", "%wx%h", str(out_png)],
@@ -1473,7 +1541,7 @@ def playback_cache_dir(anim: SpriteAnimation, cache_root: Path, long_edge: int =
     """播放缓存目录；MOV 导出复用它里面的内容裁剪框。"""
     stat = anim.path.stat()
     key = hashlib.md5(
-        f"v2|{anim.path}|{stat.st_mtime_ns}|{len(anim.frames)}|{long_edge}".encode("utf-8")
+        f"v3|{anim.path}|{stat.st_mtime_ns}|{len(anim.frames)}|{long_edge}".encode("utf-8")
     ).hexdigest()[:12]
     return Path(cache_root) / "playback" / key
 
@@ -1602,7 +1670,7 @@ class PreviewManager:
                     render_svg = make_stripped_svg(svg, self.dir / "stripped")
                 stat = render_svg.stat()
                 key = hashlib.md5(
-                    f"{render_svg}|{stat.st_mtime_ns}|{stat.st_size}|{max_px}|{use_filters}".encode("utf-8")
+                    f"v3|{render_svg}|{stat.st_mtime_ns}|{stat.st_size}|{max_px}|{use_filters}".encode("utf-8")
                 ).hexdigest()
                 out = self.dir / f"{key}.png"
                 if not out.exists() or out.stat().st_mtime_ns < stat.st_mtime_ns:
@@ -3983,7 +4051,7 @@ class PsdDialog(tk.Toplevel):
         ttk.Label(body, text="最长边：").grid(row=1, column=0, sticky="w", pady=4)
         ttk.Combobox(
             body, textvariable=self.size_var, width=12, state="readonly",
-            values=("1024", "1536", "2048", "3072"),
+            values=("1024", "1536", "2048", "3072", "4096"),
         ).grid(row=1, column=1, sticky="w")
 
         ttk.Checkbutton(
