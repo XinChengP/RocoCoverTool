@@ -1920,8 +1920,9 @@ class PsdWorker(threading.Thread):
         self.crop = crop
 
     def run(self) -> None:
-        staging = self.out_psd.parent / f".psd_{self.out_psd.stem}"
-        shutil.rmtree(staging, ignore_errors=True)
+        # Photoshop/Windows PowerShell 对 UTF-8 中文路径解析不稳，先在
+        # 纯英文临时目录合成 PSD，完成后再移动回中文输出目录。
+        staging = Path(tempfile.mkdtemp(prefix="roco_psd_"))
         try:
             layers = analyze_frame_layers(self.frame_svg, self.label_map)
             if not layers:
@@ -1946,10 +1947,20 @@ class PsdWorker(threading.Thread):
                 return
 
             self.app.post(("log", f"图层渲染完成，调用 Photoshop 合成 {len(rendered)} 层…"))
+            psd_tmp = staging / "layers.psd"
             ok2, msg2 = assemble_layered_psd(
-                rendered, self.out_psd, dims[0], dims[1], staging
+                rendered, psd_tmp, dims[0], dims[1], staging
             )
             if ok2:
+                try:
+                    self.out_psd.parent.mkdir(parents=True, exist_ok=True)
+                    if self.out_psd.exists():
+                        self.out_psd.unlink()
+                    shutil.move(str(psd_tmp), str(self.out_psd))
+                except Exception as exc:
+                    self.app.post(("psd_done", False, self.out_psd, len(layers),
+                                   f"PSD 已生成但移动到输出目录失败：{exc}"))
+                    return
                 shutil.rmtree(staging, ignore_errors=True)
                 self.app.post(("psd_done", True, self.out_psd, len(layers),
                                f"{dims[0]}×{dims[1]} / {len(layers)} 层"))
