@@ -52,7 +52,7 @@ from tkinter.scrolledtext import ScrolledText
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.6"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 CACHE_DIR = BASE_DIR / "cache"
@@ -3178,8 +3178,13 @@ class App(tk.Tk):
             if width <= 100:
                 self.after(300, lambda: self._set_sashes(paned))
                 return
-            paned.sashpos(0, min(380, int(width * 0.27)))
-            paned.sashpos(1, min(720, int(width * 0.52)))
+            left = min(360, max(300, int(width * 0.245)))
+            mid_end = min(
+                width - 460,
+                max(left + 330, int(width * 0.47)),
+            )
+            paned.sashpos(0, left)
+            paned.sashpos(1, mid_end)
         except Exception:
             pass
 
@@ -3294,13 +3299,16 @@ class App(tk.Tk):
             height=10,
         )
         for key, text, width, anchor in (
-            ("file", "文件", 140, "w"),
-            ("anims", "动画", 40, "center"),
-            ("frames", "帧数", 40, "center"),
-            ("status", "状态", 105, "w"),
+            ("file", "文件", 95, "w"),
+            ("anims", "动画", 38, "center"),
+            ("frames", "帧数", 38, "center"),
+            ("status", "状态", 80, "w"),
         ):
             self.queue_tree.heading(key, text=text)
-            self.queue_tree.column(key, width=width, anchor=anchor, stretch=False)
+            self.queue_tree.column(
+                key, width=width, anchor=anchor,
+                stretch=(key == "file"),
+            )
         self.queue_tree.grid(row=0, column=0, sticky="nsew")
         ysb = ttk.Scrollbar(frame, orient="vertical", command=self.queue_tree.yview)
         ysb.grid(row=0, column=1, sticky="ns")
@@ -3315,16 +3323,20 @@ class App(tk.Tk):
 
         buttons = ttk.Frame(frame)
         buttons.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        buttons.columnconfigure(0, weight=1, uniform="queue")
+        buttons.columnconfigure(1, weight=1, uniform="queue")
         self.btn_batch = ttk.Button(buttons, text="批量解包", command=self.start_batch_extract)
-        self.btn_batch.pack(side="left")
-        self.btn_stop = ttk.Button(buttons, text="停止", command=self.on_stop, state="disabled")
-        self.btn_stop.pack(side="left", padx=4)
+        self.btn_batch.grid(row=0, column=0, sticky="ew", padx=(0, 3))
+        self.btn_stop = ttk.Button(
+            buttons, text="停止", command=self.on_stop, state="disabled"
+        )
+        self.btn_stop.grid(row=0, column=1, sticky="ew", padx=(3, 0))
         self.btn_clear = ttk.Button(buttons, text="清空队列", command=self.clear_queue)
-        self.btn_clear.pack(side="left")
+        self.btn_clear.grid(row=1, column=0, sticky="ew", padx=(0, 3), pady=(3, 0))
         self.btn_asset_pack = ttk.Button(
             buttons, text="批量素材包", command=self.asset_pack
         )
-        self.btn_asset_pack.pack(side="left", padx=(4, 0))
+        self.btn_asset_pack.grid(row=1, column=1, sticky="ew", padx=(3, 0), pady=(3, 0))
 
         self.queue_progress = ttk.Progressbar(frame, mode="determinate", maximum=1, value=0)
         self.queue_progress.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
@@ -3352,9 +3364,9 @@ class App(tk.Tk):
             height=10,
         )
         for key, text, width, anchor in (
-            ("label", "动画（中文）", 190, "w"),
-            ("id", "Sprite ID", 70, "center"),
-            ("frames", "帧数", 50, "center"),
+            ("label", "动画（中文）", 170, "w"),
+            ("id", "Sprite ID", 65, "center"),
+            ("frames", "帧数", 45, "center"),
         ):
             self.anim_tree.heading(key, text=text)
             self.anim_tree.column(key, width=width, anchor=anchor, stretch=(key == "label"))
@@ -3385,7 +3397,7 @@ class App(tk.Tk):
         self.preview_view.pack(fill="both", expand=True)
 
         zoom_bar = tk.Frame(preview_box, bg="#1d1d1d", bd=0)
-        zoom_bar.place(relx=0.995, rely=0.01, anchor="ne")
+        self.zoom_bar = zoom_bar
 
         def zoom_button(text: str, command, width: int = 2) -> tk.Button:
             button = tk.Button(
@@ -3482,83 +3494,92 @@ class App(tk.Tk):
             range_row, text="全段", command=self._reset_range,
         ).pack(side="left", padx=(2, 0))
 
-        opts = ttk.Frame(frame)
-        opts.grid(row=3, column=0, sticky="ew", pady=(8, 0))
-        ttk.Label(opts, text="输出最长边：").grid(row=0, column=0, sticky="w")
+        tools = ttk.LabelFrame(frame, text="预览辅助", padding=(6, 2))
+        tools.grid(row=3, column=0, sticky="ew", pady=(6, 0))
+        ttk.Button(
+            tools, text="精确预览（慢）", command=self.exact_preview,
+        ).pack(side="left")
+        self.btn_overview = ttk.Button(
+            tools, text="帧总览", command=self.show_frame_overview,
+            state="disabled",
+        )
+        self.btn_overview.pack(side="left", padx=(4, 0))
+        ttk.Checkbutton(
+            tools, text="棋盘格", variable=self.checker_var,
+            command=self._on_checker,
+        ).pack(side="left", padx=(10, 0))
+        ttk.Checkbutton(
+            tools, text="洋葱皮", variable=self.onion_var,
+            command=self._on_onion,
+        ).pack(side="left", padx=(4, 0))
+        ttk.Button(
+            tools, text="重置视图", command=self.preview_view.reset_view,
+        ).pack(side="right")
+
+        export_box = ttk.LabelFrame(frame, text="导出设置", padding=(6, 2))
+        export_box.grid(row=4, column=0, sticky="ew", pady=(4, 0))
+        export_box.columnconfigure(4, weight=1)
+        ttk.Label(export_box, text="最长边：").grid(row=0, column=0, sticky="w")
         self.size_combo = ttk.Combobox(
-            opts, textvariable=self.size_var, width=9, state="readonly",
+            export_box, textvariable=self.size_var, width=8, state="readonly",
             values=("2048", "4096", "6000", "8192", "自定义"),
         )
-        self.size_combo.grid(row=0, column=1, padx=(0, 4))
-        ttk.Label(opts, text="px").grid(row=0, column=2, sticky="w")
+        self.size_combo.grid(row=0, column=1, sticky="w", padx=(0, 4))
+        ttk.Label(export_box, text="px").grid(row=0, column=2, sticky="w")
         self.custom_spin = ttk.Spinbox(
-            opts, from_=MIN_TARGET, to=MAX_TARGET, increment=128,
-            width=10, textvariable=self.custom_size_var,
+            export_box, from_=MIN_TARGET, to=MAX_TARGET, increment=128,
+            width=8, textvariable=self.custom_size_var,
         )
-        self.custom_spin.grid(row=0, column=3, padx=(6, 0))
+        self.custom_spin.grid(row=0, column=3, padx=(5, 0))
         self.custom_spin.configure(state="disabled")
-        self.trim_check = ttk.Checkbutton(opts, text="裁掉透明边", variable=self.trim_var)
-        self.trim_check.grid(row=0, column=4, padx=(12, 0))
-        ttk.Button(
-            opts, text="精确预览（慢）", command=self.exact_preview,
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
         ttk.Checkbutton(
-            opts, text="导出保留滤镜（慢）", variable=self.export_filters_var,
-        ).grid(row=1, column=2, columnspan=3, sticky="w", pady=(4, 0))
-        self.btn_overview = ttk.Button(
-            opts, text="帧总览", command=self.show_frame_overview, state="disabled",
-        )
-        self.btn_overview.grid(row=1, column=5, padx=(10, 0), pady=(4, 0), sticky="w")
-        ttk.Checkbutton(
-            opts, text="保留原始画布（不裁边）",
+            export_box, text="保留原始画布（不裁边）",
             variable=self.layered_mode_var, command=self._on_layered_mode,
-        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(2, 0))
+        ).grid(row=0, column=4, sticky="w", padx=(10, 0))
         ttk.Checkbutton(
-            opts, text="棋盘格", variable=self.checker_var,
-            command=self._on_checker,
-        ).grid(row=2, column=4, sticky="w", padx=(8, 0), pady=(2, 0))
-        ttk.Checkbutton(
-            opts, text="洋葱皮", variable=self.onion_var,
-            command=self._on_onion,
-        ).grid(row=2, column=5, sticky="w", padx=(4, 0), pady=(2, 0))
-        ttk.Button(
-            opts, text="重置视图", command=self.preview_view.reset_view,
-        ).grid(row=2, column=6, sticky="w", padx=(6, 0), pady=(2, 0))
-
-        self.estimate_var = tk.StringVar(value="预计尺寸：—")
-        ttk.Label(frame, textvariable=self.estimate_var).grid(
-            row=4, column=0, sticky="w", pady=(4, 0)
+            export_box, text="导出保留滤镜（慢）", variable=self.export_filters_var,
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 0))
+        self.trim_check = ttk.Checkbutton(
+            export_box, text="裁掉透明边", variable=self.trim_var,
         )
+        self.trim_check.grid(row=1, column=3, sticky="w", padx=(5, 0), pady=(2, 0))
+        self.estimate_var = tk.StringVar(value="预计尺寸：—")
+        ttk.Label(
+            export_box, textvariable=self.estimate_var, foreground="#555",
+        ).grid(row=1, column=4, sticky="e", padx=(8, 0), pady=(2, 0))
 
         actions = ttk.Frame(frame)
-        actions.grid(row=5, column=0, sticky="ew", pady=(8, 0))
+        actions.grid(row=5, column=0, sticky="ew", pady=(6, 0))
+        for col in range(4):
+            actions.columnconfigure(col, weight=1, uniform="actions")
         self.btn_export = ttk.Button(
             actions, text="导出当前帧", style="Accent.TButton", command=self.export_current
         )
-        self.btn_export.pack(side="left")
-        self.btn_export_all = ttk.Button(actions, text="导出该动画全部帧", command=self.export_all)
-        self.btn_export_all.pack(side="left", padx=4)
+        self.btn_export.grid(row=0, column=0, sticky="ew", padx=(0, 3))
+        self.btn_export_all = ttk.Button(
+            actions, text="导出全部帧", command=self.export_all
+        )
+        self.btn_export_all.grid(row=0, column=1, sticky="ew", padx=3)
         self.btn_export_selected = ttk.Button(
             actions, text="导出所选首帧", command=self.export_selected_animations
         )
-        self.btn_export_selected.pack(side="left", padx=4)
-        ttk.Button(actions, text="打开导出目录", command=self.open_output_dir).pack(side="right")
-
-        actions2 = ttk.Frame(frame)
-        actions2.grid(row=6, column=0, sticky="ew", pady=(4, 0))
-        self.btn_mov = ttk.Button(actions2, text="导出 MOV", command=self.export_mov)
-        self.btn_mov.pack(side="left", padx=(0, 4))
-        self.btn_psd = ttk.Button(actions2, text="导出 PSD", command=self.export_psd)
-        self.btn_psd.pack(side="left", padx=4)
-        self.btn_fla = ttk.Button(actions2, text="导出 FLA", command=self.export_fla)
-        self.btn_fla.pack(side="left", padx=4)
+        self.btn_export_selected.grid(row=0, column=2, sticky="ew", padx=3)
+        ttk.Button(
+            actions, text="打开导出目录", command=self.open_output_dir
+        ).grid(row=0, column=3, sticky="ew", padx=(3, 0))
+        self.btn_mov = ttk.Button(actions, text="导出 MOV", command=self.export_mov)
+        self.btn_mov.grid(row=1, column=0, sticky="ew", padx=(0, 3), pady=(3, 0))
+        self.btn_psd = ttk.Button(actions, text="导出 PSD", command=self.export_psd)
+        self.btn_psd.grid(row=1, column=1, sticky="ew", padx=3, pady=(3, 0))
+        self.btn_fla = ttk.Button(actions, text="导出 FLA", command=self.export_fla)
+        self.btn_fla.grid(row=1, column=2, sticky="ew", padx=3, pady=(3, 0))
         self.btn_favorites = ttk.Button(
-            actions2, text="收藏夹 (0)", command=self.show_favorites
+            actions, text="收藏夹 (0)", command=self.show_favorites
         )
-        self.btn_favorites.pack(side="left", padx=4)
+        self.btn_favorites.grid(row=1, column=3, sticky="ew", padx=(3, 0), pady=(3, 0))
 
         self.export_progress = ttk.Progressbar(frame, mode="determinate", maximum=1, value=0)
-        self.export_progress.grid(row=7, column=0, sticky="ew", pady=(6, 0))
+        self.export_progress.grid(row=6, column=0, sticky="ew", pady=(6, 0))
 
         if self.layered_mode_var.get():
             self.trim_var.set(False)
@@ -3568,7 +3589,7 @@ class App(tk.Tk):
         frame = ttk.LabelFrame(self, text="运行日志", padding=4)
         frame.grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 4))
         frame.columnconfigure(0, weight=1)
-        self.log_text = ScrolledText(frame, height=7, wrap="word", state="disabled",
+        self.log_text = ScrolledText(frame, height=5, wrap="word", state="disabled",
                                      font=("Consolas", 9))
         self.log_text.grid(row=0, column=0, sticky="ew")
         ttk.Label(self, textvariable=self.status_var, anchor="w", padding=(8, 2)).grid(
@@ -3837,7 +3858,7 @@ class App(tk.Tk):
         self.range_end_var.set(count)
         self.range_start_spin.configure(from_=1, to=count, state="normal")
         self.range_end_spin.configure(from_=1, to=count, state="normal")
-        self.btn_export_all.configure(text="导出该动画全部帧")
+        self.btn_export_all.configure(text="导出全部帧")
         self._syncing_range = False
         self._syncing_frame = True
         self.frame_scale.configure(from_=1, to=count, state="normal" if count > 1 else "disabled")
@@ -3966,7 +3987,7 @@ class App(tk.Tk):
             self.btn_export_all.configure(text="导出区段帧")
         else:
             self.status_var.set("已关闭区段限制")
-            self.btn_export_all.configure(text="导出该动画全部帧")
+            self.btn_export_all.configure(text="导出全部帧")
         self._update_frame_info()
 
     def _on_range_change(self) -> None:
@@ -3990,7 +4011,7 @@ class App(tk.Tk):
         self._syncing_range = False
         self.btn_export_all.configure(
             text="导出区段帧" if self.range_enabled_var.get()
-            else "导出该动画全部帧"
+            else "导出全部帧"
         )
         if self.range_enabled_var.get():
             self.status_var.set(f"仅播放/导出区段：第 {start}–{end} 帧")
@@ -4025,7 +4046,7 @@ class App(tk.Tk):
         self.range_end_var.set(len(self.current_anim.frames))
         self._syncing_range = False
         self.range_enabled_var.set(False)
-        self.btn_export_all.configure(text="导出该动画全部帧")
+        self.btn_export_all.configure(text="导出全部帧")
         self._update_frame_info()
         self.status_var.set("已恢复整段")
 
@@ -4083,9 +4104,6 @@ class App(tk.Tk):
             return
         target_w, target_h = pv.display_target_size()
         target_max = max(target_w, target_h)
-        source_max = max(pv.photo.width(), pv.photo.height())
-        if target_max <= source_max * 1.08:
-            return
         crop = None
         if self.preview_uses_playback:
             crop = playback_crop_for(
@@ -4787,7 +4805,12 @@ class App(tk.Tk):
 
     def _on_preview_zoom(self, percent: int | None) -> None:
         try:
-            self.zoom_text_var.set("—" if percent is None else f"{percent}%")
+            if percent is None:
+                self.zoom_text_var.set("—")
+                self.zoom_bar.place_forget()
+            else:
+                self.zoom_text_var.set(f"{percent}%")
+                self.zoom_bar.place(relx=0.995, rely=0.01, anchor="ne")
         except Exception:
             pass
         if percent is not None and self.playing:
