@@ -51,7 +51,7 @@ from tkinter.scrolledtext import ScrolledText
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "1.2"
+APP_VERSION = "1.3"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 CACHE_DIR = BASE_DIR / "cache"
@@ -542,6 +542,122 @@ def render_frame_layers(frame_svg: Path, layers: list[FrameLayer], tool,
                 on_progress(done, len(variants), variants[i][1].name)
 
     return True, [r for r in results if r], dims, ""
+
+
+def fix_layer_seams(layers: list[tuple[Path, str]], full_png: Path,
+                    work_dir: Path, tool: Toolchain, target: int,
+                    stop_event: threading.Event, on_progress=None
+                    ) -> tuple[bool, list[tuple[Path, str]], str]:
+    """只填补图层合成的真实缺口，不移动原本已经覆盖的色块边界。
+
+    做法：整帧直出图作为覆盖参照，图层合成图与其比较得到 gap mask；
+    每个图层只把膨胀 1px 后、且落在 gap 里的 alpha 补上，RGB 仍取原图层
+    （新增边缘取整帧颜色），因此不会把相邻颜色往内糊 1px。
+    """
+    if not tool.magick_ok:
+        return False, [], "未配置 ImageMagick"
+    if not layers:
+        return False, [], "没有图层"
+    full_png = Path(full_png)
+    if not full_png.is_file():
+        return False, [], "整帧参照图不存在"
+
+    work_dir = Path(work_dir)
+    fixed_dir = work_dir / "seam_fixed"
+    fixed_dir.mkdir(parents=True, exist_ok=True)
+    base_png = work_dir / "seam_base.png"
+    gap_png = work_dir / "seam_gap.png"
+    layer_paths = [p for p, _ in layers]
+
+    code, out, err = tool.run_capture(
+        [tool.magick, *[str(p) for p in layer_paths],
+         "-colorspace", "sRGB", "-background", "none", "-flatten",
+         "-depth", "8", str(base_png)],
+        timeout=600,
+    )
+    if code != 0 or not base_png.is_file():
+        return False, [], (err or out or "图层合成参照失败").splitlines()[0][:300]
+
+    code, out, err = tool.run_capture(
+        [tool.magick,
+         str(full_png), "-alpha", "extract",
+         "-write", "mpr:fullA", "+delete",
+         str(base_png), "-alpha", "extract",
+         "-write", "mpr:baseA", "+delete",
+         "mpr:fullA", "mpr:baseA", "-compose", "MinusSrc", "-composite",
+         "-threshold", "8", "-depth", "8", str(gap_png)],
+        timeout=600,
+    )
+    if code != 0 or not gap_png.is_file():
+        return False, [], (err or out or "接缝缺口分析失败").splitlines()[0][:300]
+    code, out, err = tool.run_capture(
+        [tool.magick, str(gap_png), "-format", "%[max]", "info:"],
+        timeout=30,
+    )
+    try:
+        gap_max = int(float(out.strip() or "0"))
+    except Exception:
+        gap_max = 1
+    if gap_max <= 0:
+        return True, list(layers), "无需修复"
+
+    def fix_one(item: tuple[Path, str]) -> tuple[bool, str]:
+        layer_png, name = item
+        out_png = fixed_dir / layer_png.name
+        tmp_png = fixed_dir / f".tmp_{layer_png.name}"
+        cmd = [
+            tool.magick, str(layer_png), "-alpha", "extract",
+            "-write", "mpr:O", "+delete",
+            str(full_png), "-alpha", "extract",
+            "-write", "mpr:fullA", "+delete",
+            str(gap_png), "-write", "mpr:gap", "+delete",
+            "mpr:O", "-morphology", "Dilate", "Diamond:1",
+            "-write", "mpr:D", "+delete",
+            "mpr:D", "mpr:fullA", "-compose", "Darken", "-composite",
+            "-write", "mpr:cand", "+delete",
+            "mpr:cand", "mpr:gap", "-compose", "Multiply", "-composite",
+            "-write", "mpr:candg", "+delete",
+            "mpr:O", "mpr:candg", "-compose", "Lighten", "-composite",
+            "-write", "mpr:alpha_new", "+delete",
+            str(full_png), str(layer_png), "-compose", "Over", "-composite",
+            "-alpha", "off", "mpr:alpha_new", "-compose", "CopyOpacity",
+            "-composite", "-depth", "8", str(tmp_png),
+        ]
+        code, out, err = tool.run_capture(cmd, timeout=600)
+        if code != 0 or not tmp_png.is_file() or tmp_png.stat().st_size == 0:
+            return False, (err or out or f"{name} 接缝修复失败").splitlines()[0][:300]
+        try:
+            os.replace(tmp_png, out_png)
+        except OSError as exc:
+            return False, f"{name} 接缝修复写入失败：{exc}"
+        return True, name
+
+    total = len(layers)
+    done = 0
+    fixed: list[tuple[Path, str] | None] = [None] * total
+    workers = 2 if target >= 4096 else 4
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(fix_one, item): i for i, item in enumerate(layers)}
+        for future in as_completed(futures):
+            if stop_event.is_set():
+                for pending in futures:
+                    pending.cancel()
+                return False, [], "已取消"
+            i = futures[future]
+            try:
+                ok, msg = future.result()
+            except Exception as exc:
+                ok, msg = False, str(exc)
+            if not ok:
+                for pending in futures:
+                    pending.cancel()
+                return False, [], msg
+            layer_png, name = layers[i]
+            fixed[i] = (fixed_dir / layer_png.name, name)
+            done += 1
+            if on_progress:
+                on_progress(done, total, name)
+    return True, [item for item in fixed if item], ""
 
 
 def assemble_layered_psd(layers: list[tuple[Path, str]], out_psd: Path,
@@ -2001,7 +2117,8 @@ class PsdWorker(threading.Thread):
                  frame_svg: Path, out_psd: Path, target: int, use_filters: bool,
                  strip_dir: Path, label_map: dict[int, str],
                  stop_event: threading.Event,
-                 crop: tuple[int, int, int, int] | None = None):
+                 crop: tuple[int, int, int, int] | None = None,
+                 fix_seams: bool = True):
         super().__init__(daemon=True)
         self.app = app
         self.tool = tool
@@ -2014,6 +2131,48 @@ class PsdWorker(threading.Thread):
         self.label_map = label_map
         self.stop_event = stop_event
         self.crop = crop
+        self.fix_seams = fix_seams
+
+    def _render_full_reference(self, staging: Path,
+                               dims: tuple[int, int]) -> tuple[bool, str]:
+        full_png = staging / "full_reference.png"
+        try:
+            strip_svg = (
+                self.frame_svg if self.use_filters
+                else make_stripped_svg(self.frame_svg, self.strip_dir)
+            )
+            if self.crop:
+                bx, by, bw, bh = self.crop
+                scale = self.target / max(bw, bh)
+                percent = scale * 100.0
+                crop_x = max(0, int(round(bx * scale)))
+                crop_y = max(0, int(round(by * scale)))
+                ok, msg = self.tool.render_playback_frame(
+                    strip_svg, full_png, percent, dims[0], dims[1],
+                    crop_x, crop_y,
+                )
+            else:
+                ok, _, msg = self.tool.render_export(
+                    strip_svg, full_png, self.target, False
+                )
+            if not ok:
+                return False, msg
+            code, out, err = self.tool.run_capture(
+                [self.tool.magick, "identify", "-format", "%w %h",
+                 str(full_png)], timeout=60
+            )
+            try:
+                fw, fh = (int(v) for v in out.split()[:2])
+            except Exception:
+                fw, fh = 0, 0
+            if (fw, fh) != (dims[0], dims[1]):
+                return False, (
+                    f"整帧参照尺寸 {fw}×{fh} 与图层 "
+                    f"{dims[0]}×{dims[1]} 不一致"
+                )
+            return True, ""
+        except Exception as exc:
+            return False, str(exc)
 
     def run(self) -> None:
         # Photoshop/Windows PowerShell 对 UTF-8 中文路径解析不稳，先在
@@ -2041,6 +2200,33 @@ class PsdWorker(threading.Thread):
                 self.app.post(("psd_done", False, self.out_psd, len(layers),
                                msg or "图层渲染失败"))
                 return
+            if self.stop_event.is_set():
+                self.app.post(("psd_done", False, self.out_psd, len(layers), "已取消"))
+                return
+
+            # 整帧直出图作为覆盖参照，修复相邻图层抗锯齿造成的透明接缝。
+            if self.fix_seams:
+                self.app.post(("log", "渲染整帧参照，用于修复图层接缝…"))
+                full_ok, full_msg = self._render_full_reference(staging, dims)
+                if full_ok and not self.stop_event.is_set():
+                    self.app.post(("psd_heartbeat", "修复图层接缝中…"))
+                    fix_ok, fixed, fix_msg = fix_layer_seams(
+                        rendered, staging / "full_reference.png", staging,
+                        self.tool, self.target, self.stop_event,
+                        on_progress=lambda i, n, name: self.app.post(
+                            ("psd_progress", i, n, f"接缝 {name}")
+                        ),
+                    )
+                    if fix_ok and fix_msg == "无需修复":
+                        self.app.post(("log", "图层接缝检查完成：无需修复"))
+                    elif fix_ok and fixed:
+                        rendered = fixed
+                        self.app.post(("log", f"图层接缝已修复：{len(fixed)} 层"))
+                    else:
+                        self.app.post(("log", f"图层接缝修复失败，保留原图层：{fix_msg}"))
+                elif full_msg:
+                    self.app.post(("log", f"跳过接缝修复：{full_msg}"))
+
             if self.stop_event.is_set():
                 self.app.post(("psd_done", False, self.out_psd, len(layers), "已取消"))
                 return
@@ -4633,6 +4819,7 @@ class App(tk.Tk):
             bool(result["use_filters"]),
             Path(self.cfg.get("cache_dir")) / "preview" / "stripped",
             label_map, self.stop_event, crop=crop,
+            fix_seams=bool(result.get("fix_seams", True)),
         )
         self.worker.start()
 
@@ -5450,6 +5637,7 @@ class PsdDialog(tk.Toplevel):
 
         self.size_var = tk.StringVar(value="2048")
         self.filters_var = tk.BooleanVar(value=False)
+        self.seams_var = tk.BooleanVar(value=True)
 
         body = ttk.Frame(self, padding=12)
         body.pack(fill="both", expand=True)
@@ -5469,15 +5657,19 @@ class PsdDialog(tk.Toplevel):
         ttk.Checkbutton(
             body, text="保留滤镜（慢，但保留发光/阴影）", variable=self.filters_var,
         ).grid(row=2, column=1, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Checkbutton(
+            body, text="修复图层接缝（推荐，增加约 10–60 秒）",
+            variable=self.seams_var,
+        ).grid(row=3, column=1, columnspan=2, sticky="w", pady=(2, 0))
 
         ttk.Label(
             body,
             text=f"当前帧可拆出约 {layer_count} 个图层；合成由 Photoshop 完成。",
             foreground="#666",
-        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         buttons = ttk.Frame(body)
-        buttons.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        buttons.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
         ttk.Button(buttons, text="开始导出", command=self._ok).pack(side="right", padx=6)
 
@@ -5490,6 +5682,7 @@ class PsdDialog(tk.Toplevel):
         self.result = {
             "target": target,
             "use_filters": bool(self.filters_var.get()),
+            "fix_seams": bool(self.seams_var.get()),
         }
         self.destroy()
 
