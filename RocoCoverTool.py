@@ -134,7 +134,15 @@ def read_swf_frame_rate(swf: Path) -> float:
 
 XFL_NS = "http://ns.adobe.com/xfl/2008/"
 XFL = "{" + XFL_NS + "}"
+SVG_NS = "http://www.w3.org/2000/svg"
+SVG = "{" + SVG_NS + "}"
+XLINK_NS = "http://www.w3.org/1999/xlink"
+XLINK = "{" + XLINK_NS + "}"
+FFDEC_NS = "https://www.free-decompiler.com/flash"
+FFDEC = "{" + FFDEC_NS + "}"
 ET.register_namespace("", XFL_NS)
+ET.register_namespace("xlink", XLINK_NS)
+ET.register_namespace("ffdec", FFDEC_NS)
 
 
 def _read_sprite_dependencies(xml_path: Path) -> dict[int, set[int]]:
@@ -357,6 +365,238 @@ def make_stripped_svg(src: Path, out_dir: Path) -> Path:
     return dst
 
 
+@dataclass
+class FrameLayer:
+    index: int
+    chid: str
+    name: str
+    ancestors: list[int]
+    subtree: list[int]
+
+
+def _resolve_svg_use(use, defs):
+    href = use.get(XLINK + "href") or use.get("href") or ""
+    return defs.get(href.lstrip("#"))
+
+
+def analyze_frame_layers(frame_svg: Path, label_map: dict[int, str] | None = None) -> list[FrameLayer]:
+    """把当前帧拆成部件图层（按 SVG 里的 use 层级选一层）。"""
+    root = ET.parse(str(frame_svg)).getroot()
+    defs = {el.get("id"): el for el in root.iter(SVG + "g") if el.get("id")}
+    root_g = root.find(SVG + "g")
+    if root_g is None:
+        return []
+    root_uses = root_g.findall(SVG + "use")
+
+    def choose(use, depth=0):
+        target = _resolve_svg_use(use, defs)
+        if target is None:
+            return [use]
+        children = target.findall(SVG + "use")
+        has_paths = any(True for _ in target.iter(SVG + "path"))
+        if len(children) > 1:
+            return children
+        if len(children) == 1 and not has_paths and depth < 8:
+            return choose(children[0], depth + 1)
+        return [use]
+
+    if len(root_uses) > 1:
+        targets = root_uses
+    elif len(root_uses) == 1:
+        targets = choose(root_uses[0])
+    else:
+        targets = []
+
+    all_uses = list(root.iter(SVG + "use"))
+    index_of = {id(u): i for i, u in enumerate(all_uses)}
+    parent_map = {child: parent for parent in root.iter() for child in parent}
+    refs_by_href: dict[str, list] = {}
+    for u in all_uses:
+        href = u.get(XLINK + "href") or u.get("href") or ""
+        if href:
+            refs_by_href.setdefault(href, []).append(u)
+
+    layers: list[FrameLayer] = []
+    for i, target in enumerate(targets):
+        chid = str(target.get(FFDEC + "characterId") or "")
+        ancestors: list[int] = []
+        # 部件实际定义在 <defs> 的 <g id="spriteN"> 里，父级 <use> 不在
+        # 元素树父链上；需要通过 href 找到实例化这个 g 的 use 作为祖先。
+        node = target
+        while True:
+            parent = parent_map.get(node)
+            while parent is not None and not (parent.tag == SVG + "g" and parent.get("id")):
+                parent = parent_map.get(parent)
+            if parent is None:
+                break
+            gid = parent.get("id")
+            ref = next((u for u in refs_by_href.get("#" + gid, []) if id(u) in index_of), None)
+            if ref is None:
+                break
+            ancestors.append(index_of[id(ref)])
+            node = ref
+        # use 元素本身不包含它引用的 defs g，必须沿着 href 递归收集
+        # 引用链里的所有 use，否则子部件会被当成“不可见”隐藏掉。
+        def collect_use_tree(use, seen):
+            if id(use) in seen:
+                return []
+            seen.add(id(use))
+            result = [index_of[id(use)]] if id(use) in index_of else []
+            ref = _resolve_svg_use(use, defs)
+            if ref is not None:
+                for child in ref.findall(SVG + "use"):
+                    result.extend(collect_use_tree(child, seen))
+            return result
+
+        subtree = collect_use_tree(target, set())
+        base_name = ""
+        if chid.isdigit() and label_map:
+            base_name = label_map.get(int(chid), "")
+        if not base_name:
+            base_name = f"部件_chid{chid}" if chid else f"部件_{i + 1:02d}"
+        base_name = re.sub(r'[\/:*?"<>|]', "_", base_name)
+        layers.append(FrameLayer(index_of[id(target)], chid,
+                                 f"{i + 1:02d}_{base_name}", ancestors, subtree))
+    return layers
+
+
+def render_frame_layers(frame_svg: Path, layers: list[FrameLayer], tool,
+                        out_dir: Path, target: int, use_filters: bool,
+                        strip_dir: Path, stop_event: threading.Event,
+                        on_progress=None,
+                        crop: tuple[int, int, int, int] | None = None
+                        ) -> tuple[bool, list[tuple[Path, str]],
+                                   tuple[int, int] | None, str]:
+    """为每个 FrameLayer 生成一张同画布 PNG。"""
+    base = ET.parse(str(frame_svg)).getroot()
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    results: list[tuple[Path, str]] = []
+    dims: tuple[int, int] | None = None
+    crop_scale = None
+    if crop:
+        bx, by, bw, bh = crop
+        crop_scale = target / max(bw, bh)
+        dims = (max(1, int(round(bw * crop_scale))),
+                max(1, int(round(bh * crop_scale))))
+
+    try:
+        for i, layer in enumerate(layers):
+            if stop_event.is_set():
+                return False, [], dims, "已取消"
+            root = copy.deepcopy(base)
+            uses = list(root.iter(SVG + "use"))
+            visible = set(layer.ancestors) | set(layer.subtree)
+            for j, use in enumerate(uses):
+                if j not in visible:
+                    use.set("display", "none")
+
+            ET.register_namespace("", SVG_NS)
+            variant = out_dir / f"layer_{i:03d}.svg"
+            variant.write_bytes(ET.tostring(root, encoding="utf-8", xml_declaration=True))
+            render_svg = variant
+            if not use_filters:
+                render_svg = make_stripped_svg(variant, strip_dir)
+            out_png = out_dir / f"layer_{i:03d}.png"
+            if crop and crop_scale is not None:
+                bx, by, bw, bh = crop
+                percent = crop_scale * 100.0
+                crop_x = max(0, int(round(bx * crop_scale)))
+                crop_y = max(0, int(round(by * crop_scale)))
+                ok, msg = tool.render_playback_frame(
+                    render_svg, out_png, percent, dims[0], dims[1], crop_x, crop_y
+                )
+                d = dims
+            else:
+                ok, d, msg = tool.render_export(render_svg, out_png, target, trim=False)
+            if not ok:
+                return False, results, dims, f"{layer.name}: {msg}"
+            dims = dims or d
+            results.append((out_png, layer.name))
+            if on_progress:
+                on_progress(i + 1, len(layers), layer.name)
+    finally:
+        ET.register_namespace("", XFL_NS)
+    return True, results, dims, ""
+
+
+def assemble_layered_psd(layers: list[tuple[Path, str]], out_psd: Path,
+                         width: int, height: int, work_dir: Path) -> tuple[bool, str]:
+    """调用 Photoshop JSX，把 PNG 图层合成为多图层 PSD。"""
+    out_psd = Path(out_psd)
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    jsx = work_dir / "assemble.jsx"
+    ps1 = work_dir / "assemble.ps1"
+    out_psd.parent.mkdir(parents=True, exist_ok=True)
+
+    sep = "," + chr(10)
+    files = sep.join(json.dumps(p.resolve().as_posix(), ensure_ascii=False)
+                     for p, _ in layers)
+    names = sep.join(json.dumps(n, ensure_ascii=False) for _, n in layers)
+    out_js = json.dumps(out_psd.resolve().as_posix(), ensure_ascii=False)
+
+    script = """#target photoshop
+app.displayDialogs = DialogModes.NO;
+var doc = app.documents.add(__WIDTH__, __HEIGHT__, 72, "RocoLayers", NewDocumentMode.RGB, DocumentFill.TRANSPARENT);
+var baseLayer = doc.activeLayer;
+var files = [
+__FILES__
+];
+var names = [
+__NAMES__
+];
+for (var i = 0; i < files.length; i++) {
+    var src = app.open(new File(files[i]));
+    var lyr = src.activeLayer.duplicate(doc, ElementPlacement.PLACEATBEGINNING);
+    app.activeDocument = doc;
+    doc.activeLayer.name = names[i];
+    src.close(SaveOptions.DONOTSAVECHANGES);
+}
+try { baseLayer.remove(); } catch (e) {}
+app.activeDocument = doc;
+var opts = new PhotoshopSaveOptions();
+opts.layers = true;
+opts.embedColorProfile = true;
+doc.saveAs(new File(__OUT__), opts, true);
+doc.close(SaveOptions.DONOTSAVECHANGES);
+"""
+    script = (script.replace("__WIDTH__", str(width))
+                    .replace("__HEIGHT__", str(height))
+                    .replace("__FILES__", files)
+                    .replace("__NAMES__", names)
+                    .replace("__OUT__", out_js))
+    jsx.write_text(script, encoding="utf-8")
+
+    safe_jsx = str(jsx.resolve()).replace("'", "''")
+    ps_lines = [
+        "$ErrorActionPreference='Stop'",
+        "try {",
+        "  $ps = New-Object -ComObject Photoshop.Application",
+        "  $ps.Visible = $false",
+        f"  $ps.DoJavaScriptFile('{safe_jsx}')",
+        "} catch {",
+        "  Write-Output ('ERR: ' + $_.Exception.Message)",
+        "  exit 1",
+        "}",
+    ]
+    ps1.write_text(chr(10).join(ps_lines), encoding="utf-8")
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=600, creationflags=creation_flags(),
+        )
+    except Exception as exc:
+        return False, str(exc)
+    detail = (proc.stdout or proc.stderr or "").strip()
+    if proc.returncode != 0:
+        return False, detail or "Photoshop 脚本执行失败"
+    if not out_psd.is_file() or out_psd.stat().st_size == 0:
+        return False, detail or "Photoshop 没有生成 PSD"
+    return True, str(out_psd)
+
+
 def creation_flags() -> int:
     return CREATE_NO_WINDOW if os.name == "nt" else 0
 
@@ -432,6 +672,20 @@ def detect_ffmpeg() -> str:
         except Exception:
             continue
     return ""
+
+
+def photoshop_available() -> bool:
+    """只查 COM 注册，不启动 Photoshop。"""
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "if ([type]::GetTypeFromProgID('Photoshop.Application')) { 'ok' } else { 'no' }"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=20, creationflags=CREATE_NO_WINDOW,
+        )
+        return "ok" in (proc.stdout or "")
+    except Exception:
+        return False
 
 
 def detect_magick() -> str:
@@ -1644,6 +1898,68 @@ class MovieWorker(threading.Thread):
             shutil.rmtree(staging, ignore_errors=True)
 
 
+class PsdWorker(threading.Thread):
+    """把当前帧拆成部件，再调用 Photoshop 合成多图层 PSD。"""
+
+    def __init__(self, app, tool: Toolchain, anim: SpriteAnimation,
+                 frame_svg: Path, out_psd: Path, target: int, use_filters: bool,
+                 strip_dir: Path, label_map: dict[int, str],
+                 stop_event: threading.Event,
+                 crop: tuple[int, int, int, int] | None = None):
+        super().__init__(daemon=True)
+        self.app = app
+        self.tool = tool
+        self.anim = anim
+        self.frame_svg = Path(frame_svg)
+        self.out_psd = Path(out_psd)
+        self.target = target
+        self.use_filters = use_filters
+        self.strip_dir = strip_dir
+        self.label_map = label_map
+        self.stop_event = stop_event
+        self.crop = crop
+
+    def run(self) -> None:
+        staging = self.out_psd.parent / f".psd_{self.out_psd.stem}"
+        shutil.rmtree(staging, ignore_errors=True)
+        try:
+            layers = analyze_frame_layers(self.frame_svg, self.label_map)
+            if not layers:
+                self.app.post(("psd_done", False, self.out_psd, 0, "没有拆出任何图层"))
+                return
+            self.app.post(("log", f"PSD 图层：{len(layers)} 个，开始渲染…"))
+
+            def progress(i, n, name):
+                self.app.post(("psd_progress", i, n, name))
+
+            ok, rendered, dims, msg = render_frame_layers(
+                self.frame_svg, layers, self.tool, staging, self.target,
+                self.use_filters, self.strip_dir, self.stop_event,
+                on_progress=progress, crop=self.crop,
+            )
+            if not ok or not rendered or dims is None:
+                self.app.post(("psd_done", False, self.out_psd, len(layers),
+                               msg or "图层渲染失败"))
+                return
+            if self.stop_event.is_set():
+                self.app.post(("psd_done", False, self.out_psd, len(layers), "已取消"))
+                return
+
+            self.app.post(("log", f"图层渲染完成，调用 Photoshop 合成 {len(rendered)} 层…"))
+            ok2, msg2 = assemble_layered_psd(
+                rendered, self.out_psd, dims[0], dims[1], staging
+            )
+            if ok2:
+                shutil.rmtree(staging, ignore_errors=True)
+                self.app.post(("psd_done", True, self.out_psd, len(layers),
+                               f"{dims[0]}×{dims[1]} / {len(layers)} 层"))
+            else:
+                self.app.post(("log", f"PSD 合成失败，图层 PNG 保留在：{staging}"))
+                self.app.post(("psd_done", False, self.out_psd, len(layers), msg2))
+        except Exception as exc:
+            self.app.post(("psd_done", False, self.out_psd, 0, str(exc)))
+
+
 class FlaWorker(threading.Thread):
     def __init__(self, app, tool: Toolchain, swf: Path, out_dir: Path,
                  stop_event: threading.Event,
@@ -2353,14 +2669,19 @@ class App(tk.Tk):
             actions, text="导出所选首帧", command=self.export_selected_animations
         )
         self.btn_export_selected.pack(side="left", padx=4)
-        self.btn_mov = ttk.Button(actions, text="导出 MOV", command=self.export_mov)
-        self.btn_mov.pack(side="left", padx=4)
-        self.btn_fla = ttk.Button(actions, text="导出 FLA", command=self.export_fla)
-        self.btn_fla.pack(side="left", padx=4)
         ttk.Button(actions, text="打开导出目录", command=self.open_output_dir).pack(side="right")
 
+        actions2 = ttk.Frame(frame)
+        actions2.grid(row=6, column=0, sticky="ew", pady=(4, 0))
+        self.btn_mov = ttk.Button(actions2, text="导出 MOV", command=self.export_mov)
+        self.btn_mov.pack(side="left", padx=(0, 4))
+        self.btn_psd = ttk.Button(actions2, text="导出 PSD", command=self.export_psd)
+        self.btn_psd.pack(side="left", padx=4)
+        self.btn_fla = ttk.Button(actions2, text="导出 FLA", command=self.export_fla)
+        self.btn_fla.pack(side="left", padx=4)
+
         self.export_progress = ttk.Progressbar(frame, mode="determinate", maximum=1, value=0)
-        self.export_progress.grid(row=6, column=0, sticky="ew", pady=(6, 0))
+        self.export_progress.grid(row=7, column=0, sticky="ew", pady=(6, 0))
 
     def _build_log_pane(self) -> None:
         frame = ttk.LabelFrame(self, text="运行日志", padding=4)
@@ -3150,6 +3471,66 @@ class App(tk.Tk):
         )
         self.worker.start()
 
+    def export_psd(self) -> None:
+        if self.busy:
+            return
+        if self.current_anim is None or not self.current_anim.frames:
+            messagebox.showinfo(APP_TITLE, "请先选择一个动画。")
+            return
+        if not photoshop_available():
+            messagebox.showerror(
+                APP_TITLE,
+                "未检测到可用的 Photoshop（COM：Photoshop.Application），"
+                "无法合成 PSD。",
+            )
+            return
+        if self.playing:
+            self.pause_playback(update_preview=False)
+        anim = self.current_anim
+        frame_index = self.current_frame_index
+        frame_svg = anim.frames[frame_index]
+        label_map: dict[int, str] = {}
+        if self.current_job is not None:
+            label_map = {
+                a.sprite_id: (a.cn_name or a.label)
+                for a in self.current_job.animations
+            }
+        layers_count = len(analyze_frame_layers(frame_svg, label_map))
+        if layers_count == 0:
+            messagebox.showinfo(APP_TITLE, "这个帧没有拆出可用图层。")
+            return
+        out_dir = self._export_out_dir() / "PSD"
+        dialog = PsdDialog(self, anim, out_dir, layers_count)
+        self.wait_window(dialog)
+        result = dialog.result
+        if not result:
+            return
+        target = int(result["target"])
+        frame_no = frame_svg.stem if frame_svg.stem.isdigit() else str(frame_index + 1)
+        out_path = out_dir / f"{anim.file_label}_{anim.sprite_id}_f{int(frame_no):03d}_{target}px.psd"
+        if out_path.exists() and not messagebox.askyesno(
+            APP_TITLE, f"{out_path.name} 已存在，覆盖吗？"
+        ):
+            return
+        if not self._confirm_disk_space(out_dir, max(800, layers_count * 25), "导出 PSD"):
+            return
+
+        crop = playback_crop_for(anim, Path(self.cfg.get("cache_dir")))
+        self.stop_event = threading.Event()
+        self.set_busy(True)
+        self.export_progress.configure(maximum=max(1, layers_count), value=0)
+        self.log(
+            f"开始导出 PSD：{anim.display_name} · 第 {frame_index + 1} 帧 · "
+            f"{layers_count} 层 · {target}px → {out_path}"
+        )
+        self.worker = PsdWorker(
+            self, self.tool, anim, frame_svg, out_path, target,
+            bool(result["use_filters"]),
+            Path(self.cfg.get("cache_dir")) / "preview" / "stripped",
+            label_map, self.stop_event, crop=crop,
+        )
+        self.worker.start()
+
     def export_mov(self) -> None:
         if self.busy:
             return
@@ -3257,7 +3638,7 @@ class App(tk.Tk):
         state = "disabled" if busy else "normal"
         for widget in (self.btn_add_swf, self.btn_add_folder, self.btn_batch,
                        self.btn_clear, self.btn_export, self.btn_export_all,
-                       self.btn_export_selected, self.btn_mov, self.btn_fla):
+                       self.btn_export_selected, self.btn_mov, self.btn_psd, self.btn_fla):
             try:
                 widget.configure(state=state)
             except Exception:
@@ -3461,6 +3842,21 @@ class App(tk.Tk):
             _, index, total, name = event
             self.export_progress.configure(maximum=max(1, total), value=index)
             self.status_var.set(f"渲染视频帧 {index}/{total}：{name}")
+        elif kind == "psd_progress":
+            _, index, total, name = event
+            self.export_progress.configure(maximum=max(1, total), value=index)
+            self.status_var.set(f"渲染图层 {index}/{total}：{name}")
+        elif kind == "psd_done":
+            _, ok, out_path, count, msg = event
+            self.set_busy(False)
+            if ok:
+                self.status_var.set("PSD 导出完成")
+                self.log(f"PSD 已导出：{msg}")
+                if messagebox.askyesno(APP_TITLE, "PSD 导出完成，打开输出目录吗？"):
+                    self._open_path(Path(out_path).parent)
+            else:
+                self.status_var.set("PSD 导出失败")
+                self.log(f"PSD 导出失败：{msg}")
         elif kind == "movie_done":
             _, ok, out_path, msg = event
             self.set_busy(False)
@@ -3517,6 +3913,65 @@ class App(tk.Tk):
 # ---------------------------------------------------------------------------
 # 设置窗口
 # ---------------------------------------------------------------------------
+
+class PsdDialog(tk.Toplevel):
+    """当前帧导出多图层 PSD 的参数窗口。"""
+
+    def __init__(self, app, anim: SpriteAnimation, out_dir: Path,
+                 layer_count: int):
+        super().__init__(app)
+        self.app = app
+        self.result: dict | None = None
+        self.title("导出多图层 PSD")
+        self.resizable(False, False)
+        self.transient(app)
+        self.grab_set()
+
+        self.size_var = tk.StringVar(value="2048")
+        self.filters_var = tk.BooleanVar(value=False)
+
+        body = ttk.Frame(self, padding=12)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+
+        ttk.Label(body, text="输出目录：").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Label(body, text=str(out_dir), foreground="#555").grid(
+            row=0, column=1, columnspan=2, sticky="w"
+        )
+
+        ttk.Label(body, text="最长边：").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Combobox(
+            body, textvariable=self.size_var, width=12, state="readonly",
+            values=("1024", "1536", "2048", "3072"),
+        ).grid(row=1, column=1, sticky="w")
+
+        ttk.Checkbutton(
+            body, text="保留滤镜（慢，但保留发光/阴影）", variable=self.filters_var,
+        ).grid(row=2, column=1, columnspan=2, sticky="w", pady=(6, 0))
+
+        ttk.Label(
+            body,
+            text=f"当前帧可拆出约 {layer_count} 个图层；合成由 Photoshop 完成。",
+            foreground="#666",
+        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        buttons = ttk.Frame(body)
+        buttons.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="开始导出", command=self._ok).pack(side="right", padx=6)
+
+    def _ok(self) -> None:
+        try:
+            target = int(self.size_var.get())
+        except Exception:
+            messagebox.showerror("导出 PSD", "尺寸无效。", parent=self)
+            return
+        self.result = {
+            "target": target,
+            "use_filters": bool(self.filters_var.get()),
+        }
+        self.destroy()
+
 
 class MovDialog(tk.Toplevel):
     """MOV 导出参数窗口。"""
