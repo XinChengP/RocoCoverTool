@@ -17,6 +17,7 @@
 - [JPEXS Free Flash Decompiler](https://github.com/jindrapetrik/jpexs-decompiler/releases) **26.4 或更高**，需要其中的 `ffdec-cli.exe`
 - [ImageMagick](https://imagemagick.org/script/download.php) 7，需要 `magick`
 - [FFmpeg](https://ffmpeg.org/download.html)（可选，导出 MOV 时需要；需要带 prores/qtrle 的完整构建）
+- Adobe Photoshop（可选，导出多图层 PSD 时需要，脚本通过 COM 调用）
 
 项目不依赖任何 pip 包。启动时会自动检测 FFDec / ImageMagick / FFmpeg；找不到时点「设置」手动指定路径，程序会保存到 `config.json`。本机会优先使用 `W:\dandanplay\ffmpeg\ffmpeg.exe` 这类已有的完整构建。
 
@@ -96,6 +97,20 @@ FFDec 会为每个图形生成大量 `feGaussianBlur` 滤镜（发光、阴影�
 - **导出保留滤镜（慢）**：默认开启，正式出图保留完整效果；如果只想要快速批量出图，可以取消勾选。
 
 「导出该动画全部帧」会按目标尺寸自动决定并行数量（4096 以下最多 4 路），去滤镜模式下 8 帧约 8 秒。
+
+## 导出多图层 PSD
+
+选中一帧后点 **「导出 PSD」**，会把当前帧拆成多个独立图层并调用 Photoshop 合成 PSD：
+
+- 按 SVG 里的部件层级拆分（例如 3313 的 Spirit 帧可拆出约 30 层）；
+- 每层都是同一画布、同一位置的透明 PNG，方向/位置不会错；
+- 图层名按顺序 + 部件 ID 命名；
+- 分辨率可选 1024 / 1536 / 2048 / 3072；
+- 默认去滤镜快速渲染；勾选「保留滤镜」会保留发光/阴影，但慢很多；
+- 如果播放缓存已生成，会复用它的裁剪框，角色填满画面；
+- 输出到 `导出/PSD/<动画名>_<SpriteID>_f<帧号>_<尺寸>px.psd`。
+
+PSD 合成依赖 Photoshop 的 COM 接口（`Photoshop.Application`）；没有安装/未注册时工具会直接提示。图层渲染失败时会保留临时图层 PNG，方便手动处理。
 
 ## 导出 MOV 视频
 
