@@ -51,7 +51,7 @@ from tkinter.scrolledtext import ScrolledText
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 CACHE_DIR = BASE_DIR / "cache"
@@ -2363,6 +2363,7 @@ class App(tk.Tk):
         self.current_anim: SpriteAnimation | None = None
         self.current_frame_index = 0
         self.current_native = (0, 0)
+        self.frame_overview = None
 
         self.filter_var = tk.StringVar()
         self.show_unnamed_var = tk.BooleanVar(value=False)
@@ -2754,6 +2755,10 @@ class App(tk.Tk):
         ttk.Checkbutton(
             opts, text="导出保留滤镜（慢）", variable=self.export_filters_var,
         ).grid(row=1, column=2, columnspan=3, sticky="w", pady=(4, 0))
+        self.btn_overview = ttk.Button(
+            opts, text="帧总览", command=self.show_frame_overview, state="disabled",
+        )
+        self.btn_overview.grid(row=1, column=5, padx=(10, 0), pady=(4, 0), sticky="w")
         ttk.Checkbutton(
             opts, text="保留原始画布（不裁边）",
             variable=self.layered_mode_var, command=self._on_layered_mode,
@@ -3030,12 +3035,14 @@ class App(tk.Tk):
     def set_animation(self, anim: SpriteAnimation) -> None:
         self.pause_playback(update_preview=False)
         self._cancel_playback_build()
+        self._close_frame_overview()
         self.play_frames = []
         self.play_ready = False
         self.play_anim_path = None
         self.play_requested = False
         try:
             self.btn_play.configure(state="disabled", text="▶ 播放")
+            self.btn_overview.configure(state="disabled")
         except Exception:
             pass
         self.current_anim = anim
@@ -3099,6 +3106,12 @@ class App(tk.Tk):
         self.frame_var.set(index + 1)
         self._syncing_frame = False
         self._update_frame_info()
+        if self.frame_overview is not None:
+            try:
+                if self.frame_overview.winfo_exists():
+                    self.frame_overview.set_current(index)
+            except tk.TclError:
+                self.frame_overview = None
         if preview:
             if self.play_ready and self.play_anim_path == self.current_anim.path:
                 self._show_play_frame(index)
@@ -3228,6 +3241,37 @@ class App(tk.Tk):
 
     # -- 播放 ---------------------------------------------------------
 
+    def _close_frame_overview(self) -> None:
+        dialog = self.frame_overview
+        self.frame_overview = None
+        if dialog is not None:
+            try:
+                dialog.destroy()
+            except tk.TclError:
+                pass
+
+    def show_frame_overview(self) -> None:
+        if self.current_anim is None or not self.current_anim.frames:
+            messagebox.showinfo(APP_TITLE, "请先选择一个动画。")
+            return
+        if not self.play_ready or self.play_anim_path != self.current_anim.path:
+            messagebox.showinfo(
+                APP_TITLE,
+                "缩略图还在准备中。等状态栏显示「动画已就绪」后再打开帧总览。",
+            )
+            return
+        try:
+            if self.frame_overview is not None and self.frame_overview.winfo_exists():
+                self.frame_overview.lift()
+                self.frame_overview.focus_force()
+                return
+        except tk.TclError:
+            self.frame_overview = None
+        self.frame_overview = FrameOverviewDialog(
+            self, self.current_anim, self.play_frames,
+            self.current_frame_index,
+        )
+
     def _cancel_playback_build(self) -> None:
         self.playback_stop.set()
 
@@ -3263,6 +3307,7 @@ class App(tk.Tk):
         self.play_ready = True
         self.play_anim_path = anim.path
         self.btn_play.configure(state="normal", text="▶ 播放")
+        self.btn_overview.configure(state="normal")
         fps = 24.0
         if self.current_job is not None:
             fps = self.current_job.frame_rate or 24.0
@@ -3280,7 +3325,9 @@ class App(tk.Tk):
         self.play_ready = False
         self.play_frames = []
         self.play_requested = False
+        self._close_frame_overview()
         self.btn_play.configure(state="disabled", text="▶ 播放")
+        self.btn_overview.configure(state="disabled")
         self.status_var.set("动画帧准备失败")
         self.log(f"动画帧准备失败：{message}")
 
@@ -3357,12 +3404,14 @@ class App(tk.Tk):
     def _reset_playback(self) -> None:
         self.pause_playback(update_preview=False)
         self._cancel_playback_build()
+        self._close_frame_overview()
         self.play_frames = []
         self.play_ready = False
         self.play_anim_path = None
         self.play_requested = False
         try:
             self.btn_play.configure(state="disabled", text="▶ 播放")
+            self.btn_overview.configure(state="disabled")
         except Exception:
             pass
 
@@ -3866,6 +3915,7 @@ class App(tk.Tk):
             "2. 点「批量解包」，等状态变成完成（约 5–30 秒/只）。\n"
             "3. 双击队列里的 SWF，在中间选择动画。\n"
             "4. 拖动帧滑块选一帧，或点「▶ 播放」连续预览；\n"
+            "   动画帧就绪后点「帧总览」可看缩略图网格，单击跳帧。\n"
             "   需要确认发光/阴影时点「精确预览（慢）」。\n"
             "5. 需要工程文件时点「导出 FLA」，用 Animate 打开。\n\n"
             "输出目录默认为「封面工具/导出」，按宠物名自动分文件夹。",
@@ -4022,6 +4072,140 @@ class App(tk.Tk):
 # ---------------------------------------------------------------------------
 # 设置窗口
 # ---------------------------------------------------------------------------
+
+class FrameOverviewDialog(tk.Toplevel):
+    """用缩略图网格浏览整段动画，点击即可跳到对应帧。"""
+
+    THUMB_MAX = 112
+    COLUMNS = 8
+
+    def __init__(self, app, anim: SpriteAnimation,
+                 frames: list[tk.PhotoImage], current: int):
+        super().__init__(app)
+        self.app = app
+        self.anim = anim
+        self.frames = frames
+        self.index = -1
+        self.thumbs: list[tk.PhotoImage] = []
+        self.labels: list[tk.Label] = []
+        self.title(f"帧总览 · {anim.display_name}")
+        self.geometry("1040x760")
+        self.minsize(960, 520)
+        self.transient(app)
+        self.configure(bg="#202020")
+
+        header = ttk.Frame(self, padding=(10, 8))
+        header.pack(fill="x")
+        ttk.Label(
+            header, text=f"{anim.display_name} · {len(frames)} 帧",
+            font=("Microsoft YaHei UI", 10, "bold"),
+        ).pack(side="left")
+        ttk.Button(header, text="关闭", command=self._on_close).pack(side="right")
+        ttk.Label(
+            header, text="单击跳转 · 双击关闭后看大图",
+            foreground="#777",
+        ).pack(side="right", padx=(0, 10))
+
+        body = ttk.Frame(self, padding=(10, 0, 10, 10))
+        body.pack(fill="both", expand=True)
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+
+        self.canvas = tk.Canvas(body, bg="#202020", highlightthickness=0)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        ysb = ttk.Scrollbar(body, orient="vertical", command=self.canvas.yview)
+        ysb.grid(row=0, column=1, sticky="ns")
+        self.canvas.configure(yscrollcommand=ysb.set)
+
+        self.inner = tk.Frame(self.canvas, bg="#202020")
+        self.canvas_window = self.canvas.create_window(
+            (0, 0), window=self.inner, anchor="nw"
+        )
+        self.inner.bind("<Configure>", self._on_inner_configure)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+        self.canvas.bind("<MouseWheel>", self._on_wheel)
+        self.inner.bind("<MouseWheel>", self._on_wheel)
+        self.bind("<Escape>", lambda _e: self._on_close())
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        self._build()
+        self.set_current(current)
+        self.after(80, self._scroll_to_current)
+
+    def _on_inner_configure(self, _event=None) -> None:
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def _on_canvas_configure(self, event) -> None:
+        self.canvas.itemconfigure(self.canvas_window, width=event.width)
+
+    def _on_wheel(self, event) -> str:
+        if event.delta:
+            self.canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+        return "break"
+
+    def _build(self) -> None:
+        if not self.frames:
+            return
+        max_dim = max(self.frames[0].width(), self.frames[0].height())
+        factor = max(1, (max_dim + self.THUMB_MAX - 1) // self.THUMB_MAX)
+        for i, frame in enumerate(self.frames):
+            thumb = frame.subsample(factor)
+            self.thumbs.append(thumb)
+            label = tk.Label(
+                self.inner, image=thumb, compound="top", text=str(i + 1),
+                bg="#202020", fg="#bcbcbc", relief="flat", bd=1,
+                font=("Microsoft YaHei UI", 7), padx=2, pady=2,
+                cursor="hand2",
+            )
+            label.grid(
+                row=i // self.COLUMNS, column=i % self.COLUMNS,
+                padx=2, pady=2,
+            )
+            label.bind("<Button-1>", lambda _e, index=i: self._choose(index))
+            label.bind(
+                "<Double-Button-1>",
+                lambda _e, index=i: self._choose_and_close(index),
+            )
+            label.bind("<MouseWheel>", self._on_wheel)
+            self.labels.append(label)
+
+    def set_current(self, index: int) -> None:
+        if not self.labels:
+            return
+        index = max(0, min(len(self.labels) - 1, int(index)))
+        if self.index == index:
+            return
+        if 0 <= self.index < len(self.labels):
+            self.labels[self.index].configure(
+                bg="#202020", fg="#bcbcbc", relief="flat"
+            )
+        self.index = index
+        self.labels[index].configure(
+            bg="#3d5a73", fg="#ffffff", relief="solid"
+        )
+
+    def _choose(self, index: int) -> None:
+        self.set_current(index)
+        self.app._set_frame_index(index)
+
+    def _choose_and_close(self, index: int) -> None:
+        self._choose(index)
+        self._on_close()
+
+    def _scroll_to_current(self) -> None:
+        if not self.labels or self.index < 0:
+            return
+        self.update_idletasks()
+        label = self.labels[self.index]
+        total = max(1, self.inner.winfo_height())
+        y = label.winfo_y()
+        self.canvas.yview_moveto(max(0.0, min(1.0, (y - 80) / total)))
+
+    def _on_close(self) -> None:
+        if self.app.frame_overview is self:
+            self.app.frame_overview = None
+        self.destroy()
+
 
 class PsdDialog(tk.Toplevel):
     """当前帧导出多图层 PSD 的参数窗口。"""
