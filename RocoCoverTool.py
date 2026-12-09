@@ -47,14 +47,15 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.scrolledtext import ScrolledText
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "1.7"
+APP_VERSION = "1.8"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
+PRESETS_PATH = BASE_DIR / "presets.json"
 CACHE_DIR = BASE_DIR / "cache"
 EXPORT_DIR = BASE_DIR / "导出"
 PREVIEW_DIR = CACHE_DIR / "preview"
@@ -1562,6 +1563,23 @@ ANIMATION_CN_RULES: list[tuple[tuple[str, ...], str]] = [
     (("special",), "特殊"),
 ]
 
+ANIMATION_PINYIN = {
+    "待机（主）": "daiji dj",
+    "待机": "daiji dj",
+    "出场": "chuchang cc",
+    "攻击": "gongji gj",
+    "受击": "shouji sj",
+    "击倒": "jidao jd",
+    "闪避": "shanbi sb",
+    "魔法起手": "mofaqishou mfqs",
+    "魔法蓄力": "mofaxuli mfxl",
+    "魔法结束": "mofajieshu mfjs",
+    "死亡": "siwang sw",
+    "回到待机": "huidaodaiji hddj",
+    "时间轴": "shijianzhou sjz",
+}
+
+
 ANIMATION_CN_ORDER: dict[str, int] = {
     "待机（主）": 0,
     "待机": 1,
@@ -1689,23 +1707,28 @@ def playback_cache_dir(anim: SpriteAnimation, cache_root: Path, long_edge: int =
     return Path(cache_root) / "playback" / key
 
 
-def compute_uniform_crop(anim: SpriteAnimation, tool: Toolchain,
-                         cache_root: Path, margin: float = 0.08,
-                         work_px: int = 200
-                         ) -> tuple[int, int, int, int] | None:
-    """计算整段动画所有帧的联合内容包围盒，并加统一边距。"""
-    if not anim.frames:
-        return None
+def uniform_crop_cache_path(anim: SpriteAnimation, cache_root: Path,
+                            margin: float = 0.08,
+                            work_px: int = 200) -> Path:
     stat = anim.path.stat()
     key = hashlib.md5(
         f"v1|{anim.path}|{stat.st_mtime_ns}|{len(anim.frames)}|"
         f"{margin}|{work_px}".encode("utf-8")
     ).hexdigest()[:12]
-    cache_dir = Path(cache_root) / "uniform"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    cache_path = cache_dir / f"{key}.json"
+    return Path(cache_root) / "uniform" / f"{key}.json"
+
+
+def load_uniform_crop(anim: SpriteAnimation, cache_root: Path,
+                      margin: float = 0.08,
+                      work_px: int = 200
+                      ) -> tuple[int, int, int, int] | None:
+    if not anim.frames:
+        return None
     try:
-        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        data = json.loads(
+            uniform_crop_cache_path(anim, cache_root, margin, work_px)
+            .read_text(encoding="utf-8")
+        )
         box = data.get("crop")
         if isinstance(box, list) and len(box) == 4:
             bx, by, bw, bh = (int(v) for v in box)
@@ -1713,6 +1736,23 @@ def compute_uniform_crop(anim: SpriteAnimation, tool: Toolchain,
                 return bx, by, bw, bh
     except Exception:
         pass
+    return None
+
+
+def compute_uniform_crop(anim: SpriteAnimation, tool: Toolchain,
+                         cache_root: Path, margin: float = 0.08,
+                         work_px: int = 200,
+                         stop_event: threading.Event | None = None,
+                         on_progress=None
+                         ) -> tuple[int, int, int, int] | None:
+    """计算整段动画所有帧的联合内容包围盒，并加统一边距。"""
+    if not anim.frames:
+        return None
+    cache_path = uniform_crop_cache_path(anim, cache_root, margin, work_px)
+    cached = load_uniform_crop(anim, cache_root, margin, work_px)
+    if cached is not None:
+        return cached
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
 
     canvas_w, canvas_h = Toolchain._svg_canvas_size(anim.frames[0])
     if canvas_w < 2 or canvas_h < 2:
@@ -1732,7 +1772,16 @@ def compute_uniform_crop(anim: SpriteAnimation, tool: Toolchain,
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(tool.trim_bbox, svg, work_px): i
                    for i, svg in enumerate(stripped)}
+        done = 0
+        total = max(1, len(stripped))
         for future in as_completed(futures):
+            if stop_event is not None and stop_event.is_set():
+                for pending in futures:
+                    pending.cancel()
+                return None
+            done += 1
+            if on_progress:
+                on_progress(done, total)
             try:
                 b = future.result()
             except Exception:
@@ -2121,7 +2170,9 @@ class ExportWorker(threading.Thread):
 class ContactSheetWorker(threading.Thread):
     def __init__(self, app, tool: Toolchain, frames: list[Path],
                  labels: list[str], out_png: Path, columns: int, cell: int,
-                 background: str, stop_event: threading.Event):
+                 background: str, stop_event: threading.Event,
+                 crop: tuple[int, int, int, int] | None = None,
+                 strip_dir: Path | None = None):
         super().__init__(daemon=True)
         self.app = app
         self.tool = tool
@@ -2132,42 +2183,96 @@ class ContactSheetWorker(threading.Thread):
         self.cell = cell
         self.background = background
         self.stop_event = stop_event
+        self.crop = crop
+        self.strip_dir = strip_dir
 
     def run(self) -> None:
         if not self.frames:
             self.app.post(("contact_done", False, self.out_png, "没有可用帧"))
             return
         self.out_png.parent.mkdir(parents=True, exist_ok=True)
-        bg = self.background
-        fill = "#444444" if bg in ("white", "none") else "#dddddd"
-        cmd = [self.tool.magick, "montage"]
-        if bg == "none":
-            cmd += ["-background", "none"]
-        else:
-            cmd += ["-background", bg]
-        cmd += ["-fill", fill, "-pointsize", "16"]
-        for label, frame in zip(self.labels, self.frames):
+        tmp_dir = self.out_png.parent / f".contact_{self.out_png.stem}"
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            def render_one(item):
+                index, svg = item
+                if self.stop_event.is_set():
+                    return index, None
+                src = svg
+                if self.strip_dir is not None:
+                    src = make_stripped_svg(svg, self.strip_dir)
+                out = tmp_dir / f"cell_{index:04d}.png"
+                if self.crop:
+                    bx, by, bw, bh = self.crop
+                    scale = self.cell / max(1, max(bw, bh))
+                    out_w = max(1, int(round(bw * scale)))
+                    out_h = max(1, int(round(bh * scale)))
+                    crop_x = max(0, int(round(bx * scale)))
+                    crop_y = max(0, int(round(by * scale)))
+                    ok, msg = self.tool.render_playback_frame(
+                        src, out, scale * 100.0, out_w, out_h, crop_x, crop_y
+                    )
+                else:
+                    ok, _, msg = self.tool.render_export(
+                        src, out, self.cell, False
+                    )
+                return index, (out if ok else None)
+
+            cells: list[Path | None] = [None] * len(self.frames)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futures = {
+                    pool.submit(render_one, item): item[0]
+                    for item in enumerate(self.frames)
+                }
+                for future in as_completed(futures):
+                    if self.stop_event.is_set():
+                        for pending in futures:
+                            pending.cancel()
+                        self.app.post(("contact_done", False, self.out_png, "已取消"))
+                        return
+                    try:
+                        index, path = future.result()
+                    except Exception:
+                        index, path = futures[future], None
+                    if path is not None:
+                        cells[index] = path
             if self.stop_event.is_set():
                 self.app.post(("contact_done", False, self.out_png, "已取消"))
                 return
-            if label:
-                cmd += ["-label", label]
-            cmd.append(str(frame))
-        cmd += [
-            "-tile", f"{self.columns}x",
-            "-geometry", f"{self.cell}x{self.cell}+6+6",
-            "-depth", "8", str(self.out_png),
-        ]
-        code, out, err = self.tool.run_capture(cmd, timeout=600)
-        if self.stop_event.is_set():
-            self.app.post(("contact_done", False, self.out_png, "已取消"))
-        elif code != 0 or not self.out_png.is_file():
-            self.app.post((
-                "contact_done", False, self.out_png,
-                (err or out or "接触表生成失败").splitlines()[0][:300],
-            ))
-        else:
-            self.app.post(("contact_done", True, self.out_png, "OK"))
+            if any(p is None for p in cells):
+                self.app.post(("contact_done", False, self.out_png, "有帧渲染失败"))
+                return
+
+            bg = self.background
+            fill = "#444444" if bg in ("white", "none") else "#dddddd"
+            cmd = [self.tool.magick, "montage"]
+            if bg == "none":
+                cmd += ["-background", "none"]
+            else:
+                cmd += ["-background", bg]
+            cmd += ["-fill", fill, "-pointsize", "16"]
+            for label, cell_path in zip(self.labels, cells):
+                if label:
+                    cmd += ["-label", label]
+                cmd.append(str(cell_path))
+            cmd += [
+                "-tile", f"{self.columns}x",
+                "-geometry", f"{self.cell}x{self.cell}+6+6",
+                "-depth", "8", str(self.out_png),
+            ]
+            code, out, err = self.tool.run_capture(cmd, timeout=600)
+            if self.stop_event.is_set():
+                self.app.post(("contact_done", False, self.out_png, "已取消"))
+            elif code != 0 or not self.out_png.is_file():
+                self.app.post((
+                    "contact_done", False, self.out_png,
+                    (err or out or "接触表生成失败").splitlines()[0][:300],
+                ))
+            else:
+                self.app.post(("contact_done", True, self.out_png, "OK"))
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 class MovieWorker(threading.Thread):
@@ -2311,7 +2416,8 @@ class PsdWorker(threading.Thread):
                  strip_dir: Path, label_map: dict[int, str],
                  stop_event: threading.Event,
                  crop: tuple[int, int, int, int] | None = None,
-                 fix_seams: bool = True, classify_layers: bool = True):
+                 fix_seams: bool = True, classify_layers: bool = True,
+                 main_only: bool = False):
         super().__init__(daemon=True)
         self.app = app
         self.tool = tool
@@ -2326,6 +2432,7 @@ class PsdWorker(threading.Thread):
         self.crop = crop
         self.fix_seams = fix_seams
         self.classify_layers = classify_layers
+        self.main_only = main_only
 
     def _render_full_reference(self, staging: Path,
                                dims: tuple[int, int]) -> tuple[bool, str]:
@@ -2459,11 +2566,25 @@ class PsdWorker(threading.Thread):
                         else:
                             new_rendered.append((png, f"[细节] {name}"))
                             layer_colors.append("gray")
-                    rendered = new_rendered
-                    self.app.post((
-                        "log",
-                        f"图层整理：主体 {main_count} 层，细节 {len(rendered) - main_count} 层",
-                    ))
+                    if self.main_only and main_count > 0:
+                        kept = []
+                        for item, color in zip(new_rendered, layer_colors):
+                            if color == "red":
+                                kept.append(item)
+                        rendered = kept
+                        layer_colors = ["red"] * len(rendered)
+                        self.app.post((
+                            "log",
+                            f"图层整理：仅保留主体 {len(rendered)} 层"
+                            f"（过滤 {len(new_rendered) - len(rendered)} 层）",
+                        ))
+                    else:
+                        rendered = new_rendered
+                        self.app.post((
+                            "log",
+                            f"图层整理：主体 {main_count} 层，"
+                            f"细节 {len(rendered) - main_count} 层",
+                        ))
             self.app.post(("log", f"图层渲染完成，调用 Photoshop 逐层导入 {len(rendered)} 层（通常 1–5 分钟）…"))
             psd_tmp = staging / "layers.psd"
 
@@ -2613,6 +2734,56 @@ class FlaWorker(threading.Thread):
 # ---------------------------------------------------------------------------
 # 主界面
 # ---------------------------------------------------------------------------
+
+class PlaybackFitWorker(threading.Thread):
+    """把播放缓存帧批量缩放到当前预览适配尺寸，供播放时平滑显示。"""
+
+    def __init__(self, app, tool: Toolchain, anim: SpriteAnimation,
+                 paths: list[Path], target_w: int, target_h: int,
+                 cache_root: Path, stop_event: threading.Event):
+        super().__init__(daemon=True)
+        self.app = app
+        self.tool = tool
+        self.anim = anim
+        self.paths = paths
+        self.target_w = target_w
+        self.target_h = target_h
+        self.cache_root = Path(cache_root)
+        self.stop_event = stop_event
+
+    def run(self) -> None:
+        if not self.paths or self.target_w <= 0 or self.target_h <= 0:
+            return
+        stat = self.anim.path.stat()
+        key = hashlib.md5(
+            f"v1|{self.anim.path}|{stat.st_mtime_ns}|{len(self.paths)}|"
+            f"{self.target_w}x{self.target_h}".encode("utf-8")
+        ).hexdigest()[:12]
+        out_dir = self.cache_root / "playback_fit" / key
+        outputs = [out_dir / p.name for p in self.paths]
+        try:
+            if not (all(p.is_file() and p.stat().st_size > 0 for p in outputs)):
+                out_dir.mkdir(parents=True, exist_ok=True)
+                if self.stop_event.is_set():
+                    return
+                code, out, err = self.tool.run_capture([
+                    self.tool.magick, "mogrify", "-path", str(out_dir),
+                    "-resize", f"{self.target_w}x{self.target_h}!",
+                    *[str(p) for p in self.paths],
+                ], timeout=600)
+                if code != 0 or not all(p.is_file() for p in outputs):
+                    raise RuntimeError(
+                        (err or out or "播放帧适配缩放失败").splitlines()[0][:300]
+                    )
+            if self.stop_event.is_set():
+                return
+            self.app.post((
+                "playback_fit_ready", self.anim, [str(p) for p in outputs],
+                (self.target_w, self.target_h),
+            ))
+        except Exception as exc:
+            self.app.post(("log", f"播放平滑帧生成失败：{exc}"))
+
 
 class PlaybackWorker(threading.Thread):
     """把选中动画预渲染成一组等尺寸、位置对齐的低清帧，供 Tk 连续播放。"""
@@ -2793,7 +2964,7 @@ class PreviewView(tk.Canvas):
     CHECKER_DARK = "#2a2a2a"
     CHECKER_SIZE = 18
 
-    def __init__(self, master, on_zoom=None):
+    def __init__(self, master, on_zoom=None, on_zoom_start=None):
         super().__init__(master, bg="#242424", highlightthickness=0)
         self.photo: tk.PhotoImage | None = None
         self.onion_photo: tk.PhotoImage | None = None
@@ -2809,6 +2980,7 @@ class PreviewView(tk.Canvas):
         self.pan_y = 0.0
         self.show_checker = True
         self.on_zoom = on_zoom
+        self.on_zoom_start = on_zoom_start
         self._checker_key = None
         self._drag_start = None
         self._pointer = None
@@ -2921,6 +3093,7 @@ class PreviewView(tk.Canvas):
     def actual_size(self) -> None:
         if self.photo is None:
             return
+        self._notify_zoom_start()
         fit = self._fit_scale()
         if fit <= 0:
             return
@@ -2955,6 +3128,7 @@ class PreviewView(tk.Canvas):
                 anchor_y: float | None = None) -> None:
         if self.photo is None:
             return
+        self._notify_zoom_start()
         fit = self._fit_scale()
         old_scale = self._display_scale or fit * self.zoom
         width = max(1, self.winfo_width())
@@ -2983,6 +3157,10 @@ class PreviewView(tk.Canvas):
     def _notify_zoom(self) -> None:
         if self.on_zoom is not None:
             self.on_zoom(self.zoom_percent())
+
+    def _notify_zoom_start(self) -> None:
+        if self.on_zoom_start is not None:
+            self.on_zoom_start()
 
     def _on_configure(self, _event=None) -> None:
         self._redraw()
@@ -3215,6 +3393,7 @@ class App(tk.Tk):
         self.frame_overview = None
         self.favorites_path = BASE_DIR / "favorites.json"
         self.favorites: list[dict] = self._load_favorites()
+        self.presets: dict[str, dict] = self._load_presets()
 
         self.filter_var = tk.StringVar()
         self.show_unnamed_var = tk.BooleanVar(value=False)
@@ -3248,6 +3427,11 @@ class App(tk.Tk):
         self.hd_key = None
         self._preview_after = None
         self.play_frames: list[tk.PhotoImage] = []
+        self.play_fit_frames: list[tk.PhotoImage] = []
+        self.play_fit_paths: list[str] = []
+        self.play_fit_anim: Path | None = None
+        self.play_fit_size: tuple[int, int] | None = None
+        self.play_fit_stop = threading.Event()
         self.play_ready = False
         self.play_anim_path: Path | None = None
         self.playing = False
@@ -3479,8 +3663,13 @@ class App(tk.Tk):
             label="全局动画搜索…", command=self.open_global_search,
             accelerator="Ctrl+Shift+F",
         )
+        tool_menu.add_command(label="导出预设…", command=self.open_presets)
+        tool_menu.add_command(
+            label="保存当前为导出预设…", command=self.save_current_preset,
+        )
         tool_menu.add_command(label="设置…", command=self.open_settings)
         tool_menu.add_command(label="打开缓存目录", command=self.open_cache_dir)
+        tool_menu.add_command(label="缓存管理…", command=self.open_cache_dialog)
         tool_menu.add_command(label="清空缓存", command=self.clear_cache)
         menubar.add_cascade(label="工具", menu=tool_menu)
 
@@ -3637,6 +3826,7 @@ class App(tk.Tk):
         self.zoom_text_var = tk.StringVar(value="—")
         self.preview_view = PreviewView(
             preview_box, on_zoom=self._on_preview_zoom,
+            on_zoom_start=self._on_preview_zoom_start,
         )
         self.preview_view.pack(fill="both", expand=True)
 
@@ -4084,6 +4274,11 @@ class App(tk.Tk):
         self._cancel_hd_preview()
         self.play_frames = []
         self.play_paths = []
+        self.play_fit_frames = []
+        self.play_fit_paths = []
+        self.play_fit_anim = None
+        self.play_fit_size = None
+        self.play_fit_stop.set()
         self.play_ready = False
         self.play_anim_path = None
         self.play_requested = False
@@ -4556,6 +4751,25 @@ class App(tk.Tk):
             return
         self.play_frames = frames
         self.play_paths = paths
+        self.play_fit_frames = []
+        self.play_fit_paths = []
+        self.play_fit_anim = None
+        self.play_fit_size = None
+        self.play_fit_stop.set()
+        if frames and len(frames) <= 300:
+            iw, ih = frames[0].width(), frames[0].height()
+            avail_w = max(40, self.preview_view.winfo_width() - 8)
+            avail_h = max(40, self.preview_view.winfo_height() - 8)
+            fit = min(1.0, avail_w / max(1, iw), avail_h / max(1, ih))
+            if fit < 0.98:
+                tw = max(1, int(round(iw * fit)))
+                th = max(1, int(round(ih * fit)))
+                self.play_fit_stop = threading.Event()
+                PlaybackFitWorker(
+                    self, self.tool, anim, [Path(p) for p in paths],
+                    tw, th, Path(self.cfg.get("cache_dir")),
+                    self.play_fit_stop,
+                ).start()
         self.play_ready = True
         self.play_anim_path = anim.path
         self.btn_play.configure(state="normal", text="▶ 播放")
@@ -4591,13 +4805,39 @@ class App(tk.Tk):
     def _show_play_frame(self, index: int) -> None:
         if not self.play_frames or index < 0 or index >= len(self.play_frames):
             return
-        image = self.play_frames[index]
+        use_fit = False
+        if self.playing and self.play_frames and self.play_fit_frames:
+            base = self.play_frames[0]
+            avail_w = max(40, self.preview_view.winfo_width() - 8)
+            avail_h = max(40, self.preview_view.winfo_height() - 8)
+            fit = min(
+                1.0,
+                avail_w / max(1, base.width()),
+                avail_h / max(1, base.height()),
+            )
+            target = (
+                max(1, int(round(base.width() * fit))),
+                max(1, int(round(base.height() * fit))),
+            )
+            use_fit = (
+                self.play_fit_anim == self.current_anim.path
+                and self.play_fit_size == target
+                and index < len(self.play_fit_frames)
+            )
+        if use_fit:
+            image = self.play_fit_frames[index]
+            source = (
+                Path(self.play_fit_paths[index])
+                if index < len(self.play_fit_paths) else None
+            )
+        else:
+            image = self.play_frames[index]
+            source = (
+                Path(self.play_paths[index])
+                if index < len(self.play_paths) else None
+            )
         self.preview_photo = image
         self.preview_uses_playback = True
-        source = (
-            Path(self.play_paths[index])
-            if index < len(self.play_paths) else None
-        )
         self.preview_view.set_photo(
             image, source_path=source, fast=self.playing
         )
@@ -4711,6 +4951,11 @@ class App(tk.Tk):
         self._cancel_hd_preview()
         self.play_frames = []
         self.play_paths = []
+        self.play_fit_frames = []
+        self.play_fit_paths = []
+        self.play_fit_anim = None
+        self.play_fit_size = None
+        self.play_fit_stop.set()
         self.play_ready = False
         self.play_anim_path = None
         self.play_requested = False
@@ -4948,6 +5193,128 @@ class App(tk.Tk):
             f"已跳到收藏帧：{anim.display_name} 第 {index + 1} 帧"
         )
 
+    def search_index_path(self) -> Path:
+        return Path(self.cfg.get("cache_dir")) / "search_index.json"
+
+    def load_or_build_search_index(self, force: bool = False) -> list[dict]:
+        path = self.search_index_path()
+        if not force:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, list) and data:
+                    return [r for r in data if isinstance(r, dict)]
+            except Exception:
+                pass
+        records: list[dict] = []
+        for job in self.job_order:
+            if not job.animations and job.is_cached():
+                job.scan()
+            pet = job.path.parent.name or job.path.stem
+            for anim in job.animations:
+                records.append({
+                    "swf": str(job.path),
+                    "anim": str(anim.path),
+                    "sprite_id": anim.sprite_id,
+                    "label": anim.label,
+                    "display": anim.display_name,
+                    "cn": anim.cn_name,
+                    "frames": len(anim.frames),
+                    "pet": pet,
+                })
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(records, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        return records
+
+    def _load_presets(self) -> dict[str, dict]:
+        defaults = {
+            "封面 4096 原始画布": {
+                "target": 4096, "crop_mode": "raw", "filters": True,
+            },
+            "视频 2048 统一裁剪": {
+                "target": 2048, "crop_mode": "uniform", "filters": False,
+            },
+            "快速素材 2048 裁边": {
+                "target": 2048, "crop_mode": "frame", "filters": False,
+            },
+        }
+        try:
+            data = json.loads(PRESETS_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data:
+                return {
+                    str(k): v for k, v in data.items() if isinstance(v, dict)
+                }
+        except Exception:
+            pass
+        try:
+            PRESETS_PATH.write_text(
+                json.dumps(defaults, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        return defaults
+
+    def _save_presets(self) -> None:
+        try:
+            PRESETS_PATH.write_text(
+                json.dumps(self.presets, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            self.log(f"导出预设保存失败：{exc}")
+
+    def save_current_preset(self) -> None:
+        target = self._parse_target()
+        if target is None:
+            return
+        name = simpledialog.askstring(
+            "保存导出预设", "预设名称：", parent=self,
+        )
+        if not name:
+            return
+        name = name.strip()
+        if not name:
+            return
+        if name in self.presets and not messagebox.askyesno(
+            APP_TITLE, f"预设「{name}」已存在，覆盖吗？"
+        ):
+            return
+        self.presets[name] = {
+            "target": target,
+            "crop_mode": self._crop_mode(),
+            "filters": bool(self.export_filters_var.get()),
+        }
+        self._save_presets()
+        self.status_var.set(f"已保存导出预设：{name}")
+        self.log(f"已保存导出预设：{name}")
+
+    def apply_preset(self, name: str) -> None:
+        preset = self.presets.get(name)
+        if not preset:
+            return
+        target = int(preset.get("target", 4096))
+        if str(target) in ("2048", "4096", "6000", "8192"):
+            self.size_var.set(str(target))
+        else:
+            self.size_var.set("自定义")
+            self.custom_size_var.set(str(target))
+        mode = str(preset.get("crop_mode", "raw"))
+        self.crop_mode_var.set(CROP_MODE_LABELS.get(mode, CROP_MODE_LABELS["raw"]))
+        self.export_filters_var.set(bool(preset.get("filters", True)))
+        self._on_crop_mode_change()
+        self._on_size_changed()
+        self.status_var.set(f"已应用导出预设：{name}")
+        self.log(f"应用导出预设：{name}")
+
+    def open_presets(self) -> None:
+        PresetDialog(self)
+
     def open_global_search(self) -> None:
         if not self.job_order:
             messagebox.showinfo(APP_TITLE, "请先添加 SWF。")
@@ -5115,6 +5482,11 @@ class App(tk.Tk):
             crops=crops if self._crop_mode() == "uniform" else None,
         )
 
+    def _on_preview_zoom_start(self) -> None:
+        if self.playing:
+            self.pause_playback(update_preview=False)
+            self.status_var.set("已暂停（缩放查看）")
+
     def _on_preview_zoom(self, percent: int | None) -> None:
         try:
             if percent is None:
@@ -5127,9 +5499,6 @@ class App(tk.Tk):
                 self.quick_bar.place(relx=0.005, rely=0.01, anchor="nw")
         except Exception:
             pass
-        if percent is not None and self.playing:
-            self.pause_playback(update_preview=False)
-            self.status_var.set("已暂停（缩放查看）")
         if percent is not None:
             self._schedule_hd_preview()
 
@@ -5332,15 +5701,16 @@ class App(tk.Tk):
     def _uniform_crop(self, anim: SpriteAnimation) -> tuple[int, int, int, int] | None:
         if self._crop_mode() != "uniform":
             return None
-        self.status_var.set(f"计算统一裁剪：{anim.display_name}…")
+        cache_root = Path(self.cfg.get("cache_dir"))
+        crop = load_uniform_crop(anim, cache_root)
+        if crop is not None:
+            return crop
         self.log(f"计算统一内容裁剪：{anim.display_name}（{len(anim.frames)} 帧）…")
-        try:
-            self.update_idletasks()
-        except Exception:
-            pass
-        crop = compute_uniform_crop(
-            anim, self.tool, Path(self.cfg.get("cache_dir"))
-        )
+        dialog = UniformCropDialog(self, anim)
+        self.wait_window(dialog)
+        if dialog.cancelled:
+            return None
+        crop = dialog.crop
         if crop is None:
             messagebox.showerror(APP_TITLE, "无法计算统一裁剪范围。")
         return crop
@@ -5702,13 +6072,11 @@ class App(tk.Tk):
             APP_TITLE, f"{out_path.name} 已存在，覆盖吗？"
         ):
             return
-        frames = [Path(p) for p in self.play_paths[start:end + 1]]
-        labels = [
-            anim.frames[i].stem
-            for i in range(start, min(end + 1, len(anim.frames)))
-        ]
+        frames = anim.frames[start:end + 1]
+        labels = [frame.stem for frame in frames]
         if not result["labels"]:
             labels = [""] * len(frames)
+        crop = playback_crop_for(anim, Path(self.cfg.get("cache_dir")))
         out_dir.mkdir(parents=True, exist_ok=True)
         self.stop_event = threading.Event()
         self.set_busy(True)
@@ -5717,12 +6085,13 @@ class App(tk.Tk):
             self.export_progress.start(12)
         except Exception:
             pass
-        self.status_var.set("生成帧接触表…")
+        self.status_var.set("渲染接触表帧…")
         self.log(f"生成帧接触表：{range_text} → {out_path}")
         self.worker = ContactSheetWorker(
             self, self.tool, frames, labels, out_path,
             int(result["columns"]), int(result["cell"]),
-            result["background"], self.stop_event,
+            result["background"], self.stop_event, crop=crop,
+            strip_dir=Path(self.cfg.get("cache_dir")) / "preview" / "stripped",
         )
         self.worker.start()
 
@@ -5793,6 +6162,7 @@ class App(tk.Tk):
             label_map, self.stop_event, crop=crop,
             fix_seams=bool(result.get("fix_seams", True)),
             classify_layers=bool(result.get("classify_layers", True)),
+            main_only=bool(result.get("main_only", False)),
         )
         self.worker.start()
 
@@ -5975,6 +6345,9 @@ class App(tk.Tk):
         path.mkdir(parents=True, exist_ok=True)
         self._open_path(path)
 
+    def open_cache_dialog(self) -> None:
+        CacheDialog(self)
+
     def open_cache_dir(self) -> None:
         path = Path(self.cfg.get("cache_dir"))
         path.mkdir(parents=True, exist_ok=True)
@@ -6133,6 +6506,21 @@ class App(tk.Tk):
         elif kind == "playback_error":
             _, anim, message = event
             self._on_playback_error(anim, message)
+        elif kind == "playback_fit_ready":
+            _, anim, paths, size = event
+            if self.current_anim is None or anim.path != self.current_anim.path:
+                return
+            try:
+                frames = [tk.PhotoImage(file=p) for p in paths]
+            except Exception as exc:
+                self.log(f"播放平滑帧加载失败：{exc}")
+                return
+            self.play_fit_frames = frames
+            self.play_fit_paths = paths
+            self.play_fit_anim = anim.path
+            self.play_fit_size = tuple(size)
+            if self.playing:
+                self._show_play_frame(self.current_frame_index)
         elif kind == "onion":
             _, token, path, error = event
             self._on_onion_ready(token, path, error)
@@ -6249,6 +6637,97 @@ class App(tk.Tk):
 # ---------------------------------------------------------------------------
 # 设置窗口
 # ---------------------------------------------------------------------------
+
+class UniformCropWorker(threading.Thread):
+    def __init__(self, anim: SpriteAnimation, tool: Toolchain,
+                 cache_root: Path, stop_event: threading.Event,
+                 out_queue: queue.Queue):
+        super().__init__(daemon=True)
+        self.anim = anim
+        self.tool = tool
+        self.cache_root = Path(cache_root)
+        self.stop_event = stop_event
+        self.out_queue = out_queue
+
+    def run(self) -> None:
+        try:
+            crop = compute_uniform_crop(
+                self.anim, self.tool, self.cache_root,
+                stop_event=self.stop_event,
+                on_progress=lambda done, total: self.out_queue.put(
+                    ("progress", done, total)
+                ),
+            )
+            self.out_queue.put(("done", crop))
+        except Exception as exc:
+            self.out_queue.put(("error", str(exc)))
+
+
+class UniformCropDialog(tk.Toplevel):
+    def __init__(self, app, anim: SpriteAnimation):
+        super().__init__(app)
+        self.app = app
+        self.anim = anim
+        self.crop = None
+        self.cancelled = False
+        self.queue: queue.Queue = queue.Queue()
+        self.stop_event = threading.Event()
+        self.title("计算统一裁剪")
+        self.resizable(False, False)
+        self.transient(app)
+        self.grab_set()
+
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(
+            body, text=f"{anim.display_name} · 正在分析 {len(anim.frames)} 帧的联合内容范围…",
+        ).pack(anchor="w")
+        self.progress = ttk.Progressbar(
+            body, mode="determinate", maximum=max(1, len(anim.frames)),
+            value=0, length=360,
+        )
+        self.progress.pack(fill="x", pady=(8, 6))
+        self.text_var = tk.StringVar(value="0 / %d" % len(anim.frames))
+        ttk.Label(body, textvariable=self.text_var, foreground="#666").pack(anchor="w")
+        ttk.Button(body, text="取消", command=self._cancel).pack(
+            side="right", pady=(8, 0)
+        )
+
+        self.worker = UniformCropWorker(
+            anim, app.tool, Path(app.cfg.get("cache_dir")),
+            self.stop_event, self.queue,
+        )
+        self.worker.start()
+        self.after(80, self._poll)
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+
+    def _poll(self) -> None:
+        if not self.winfo_exists():
+            return
+        try:
+            while True:
+                item = self.queue.get_nowait()
+                if item[0] == "progress":
+                    done, total = item[1], item[2]
+                    self.progress.configure(maximum=max(1, total), value=done)
+                    self.text_var.set(f"{done} / {total}")
+                elif item[0] == "done":
+                    self.crop = item[1]
+                    self.destroy()
+                    return
+                elif item[0] == "error":
+                    self.app.log(f"统一裁剪计算失败：{item[1]}")
+                    self.destroy()
+                    return
+        except queue.Empty:
+            pass
+        self.after(80, self._poll)
+
+    def _cancel(self) -> None:
+        self.cancelled = True
+        self.stop_event.set()
+        self.destroy()
+
 
 class RecommendationWorker(threading.Thread):
     """用每帧 alpha 覆盖率给出接触表/帧总览的推荐帧。"""
@@ -6601,7 +7080,8 @@ class GlobalSearchDialog(tk.Toplevel):
     def __init__(self, app):
         super().__init__(app)
         self.app = app
-        self.records: dict[str, tuple[SwfJob, SpriteAnimation]] = {}
+        self.records: dict[str, dict] = {}
+        self.index = app.load_or_build_search_index()
         self.title("全局动画搜索")
         self.geometry("980x640")
         self.minsize(760, 460)
@@ -6615,6 +7095,9 @@ class GlobalSearchDialog(tk.Toplevel):
         entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
         entry.bind("<Return>", lambda _e: self.refresh())
         ttk.Button(top, text="搜索", command=self.refresh).pack(side="left")
+        ttk.Button(top, text="重建索引", command=self._rebuild).pack(
+            side="left", padx=(4, 0)
+        )
         self.count_var = tk.StringVar()
         ttk.Label(
             top, textvariable=self.count_var, foreground="#666",
@@ -6656,34 +7139,63 @@ class GlobalSearchDialog(tk.Toplevel):
         self.refresh()
         entry.focus_set()
 
+    @staticmethod
+    def _fuzzy(query: str, text: str) -> bool:
+        if query in text:
+            return True
+        pos = 0
+        for ch in text:
+            if pos < len(query) and ch == query[pos]:
+                pos += 1
+                if pos == len(query):
+                    return True
+        return False
+
+    def _rebuild(self) -> None:
+        self.index = self.app.load_or_build_search_index(force=True)
+        self.refresh()
+
     def refresh(self) -> None:
         self.tree.delete(*self.tree.get_children())
         self.records = {}
         query = self.query_var.get().strip().lower()
-        results = []
-        for job in self.app.job_order:
-            pet = job.path.parent.name or job.path.stem
-            for anim in job.animations:
+        results = [r for r in self.index if isinstance(r, dict)]
+        if query:
+            tokens = [t for t in query.split() if t]
+            filtered = []
+            for record in results:
                 hay = " ".join((
-                    pet, job.path.name, anim.label, anim.cn_name,
-                    anim.display_name, str(anim.sprite_id),
+                    str(record.get("pet", "")),
+                    Path(str(record.get("swf", ""))).name,
+                    str(record.get("label", "")),
+                    str(record.get("cn", "")),
+                    str(record.get("display", "")),
+                    str(record.get("sprite_id", "")),
+                    ANIMATION_PINYIN.get(str(record.get("cn", "")), ""),
+                    ANIMATION_PINYIN.get(str(record.get("display", "")), ""),
                 )).lower()
-                if query and query not in hay:
-                    continue
-                results.append((job, anim, pet))
-        results.sort(key=lambda x: (
-            0 if x[1].label else 1,
-            x[2].lower(),
-            SpriteAnimation.sort_key(x[1]),
+                if all(t in hay for t in tokens) or self._fuzzy(query, hay):
+                    filtered.append(record)
+            results = filtered
+        results.sort(key=lambda r: (
+            0 if r.get("label") else 1,
+            str(r.get("pet", "")).lower(),
+            str(r.get("display", "")).lower(),
+            int(r.get("sprite_id", 0)),
         ))
         total = len(results)
-        for i, (job, anim, pet) in enumerate(results[:500]):
+        for i, record in enumerate(results[:500]):
             iid = str(i)
             self.tree.insert(
                 "", "end", iid=iid,
-                values=(pet, anim.display_name, anim.sprite_id, len(anim.frames)),
+                values=(
+                    record.get("pet", ""),
+                    record.get("display", ""),
+                    record.get("sprite_id", ""),
+                    record.get("frames", ""),
+                ),
             )
-            self.records[iid] = (job, anim)
+            self.records[iid] = record
         suffix = f"（显示前 500 / 共 {total}）" if total > 500 else ""
         self.count_var.set(f"{total} 个动画{suffix}")
 
@@ -6694,7 +7206,31 @@ class GlobalSearchDialog(tk.Toplevel):
         record = self.records.get(selection[0])
         if record is None:
             return
-        job, anim = record
+        swf = Path(str(record.get("swf", "")))
+        job = self.app._find_job_for_swf(str(swf))
+        if job is None and swf.is_file():
+            self.app.add_job(swf)
+            job = self.app._find_job_for_swf(str(swf))
+        if job is None:
+            messagebox.showinfo("全局搜索", "这个 SWF 不在队列里或文件不存在。", parent=self)
+            return
+        if not job.animations and job.is_cached():
+            job.scan()
+        anim_path = str(record.get("anim", ""))
+        anim = next(
+            (a for a in job.animations if str(a.path) == anim_path), None
+        )
+        if anim is None:
+            try:
+                sprite_id = int(record.get("sprite_id", -1))
+            except Exception:
+                sprite_id = -1
+            anim = next(
+                (a for a in job.animations if a.sprite_id == sprite_id), None
+            )
+        if anim is None:
+            messagebox.showinfo("全局搜索", "找不到对应动画，请重建索引。", parent=self)
+            return
         if self.app.jump_to_global_animation(job, anim):
             self.destroy()
 
@@ -6907,6 +7443,7 @@ class PsdDialog(tk.Toplevel):
         self.filters_var = tk.BooleanVar(value=False)
         self.seams_var = tk.BooleanVar(value=True)
         self.classify_var = tk.BooleanVar(value=True)
+        self.main_only_var = tk.BooleanVar(value=False)
 
         body = ttk.Frame(self, padding=12)
         body.pack(fill="both", expand=True)
@@ -6934,15 +7471,19 @@ class PsdDialog(tk.Toplevel):
             body, text="整理图层：按覆盖率标记主体层 / 细节层",
             variable=self.classify_var,
         ).grid(row=4, column=1, columnspan=2, sticky="w", pady=(2, 0))
+        ttk.Checkbutton(
+            body, text="只导出主体层（过滤小特效/细节）",
+            variable=self.main_only_var,
+        ).grid(row=5, column=1, columnspan=2, sticky="w", pady=(2, 0))
 
         ttk.Label(
             body,
             text=f"当前帧可拆出约 {layer_count} 个图层；合成由 Photoshop 完成。",
             foreground="#666",
-        ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         buttons = ttk.Frame(body)
-        buttons.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        buttons.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
         ttk.Button(buttons, text="开始导出", command=self._ok).pack(side="right", padx=6)
 
@@ -6957,6 +7498,7 @@ class PsdDialog(tk.Toplevel):
             "use_filters": bool(self.filters_var.get()),
             "fix_seams": bool(self.seams_var.get()),
             "classify_layers": bool(self.classify_var.get()),
+            "main_only": bool(self.main_only_var.get()),
         }
         self.destroy()
 
@@ -7073,6 +7615,202 @@ class MovDialog(tk.Toplevel):
             "bits_per_mb": dict(self.QUALITIES).get(self.quality_var.get(), 3000),
         }
         self.destroy()
+
+
+class PresetDialog(tk.Toplevel):
+    """导出预设列表。"""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("导出预设")
+        self.geometry("700x440")
+        self.minsize(600, 340)
+        self.transient(app)
+        self.grab_set()
+
+        body = ttk.Frame(self, padding=10)
+        body.pack(fill="both", expand=True)
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+        self.tree = ttk.Treeview(
+            body, columns=("name", "target", "crop", "filters"),
+            show="headings", selectmode="browse",
+        )
+        for key, text, width in (
+            ("name", "预设", 220),
+            ("target", "最长边", 90),
+            ("crop", "裁剪", 160),
+            ("filters", "滤镜", 70),
+        ):
+            self.tree.heading(key, text=text)
+            self.tree.column(key, width=width, anchor="w",
+                             stretch=(key == "name"))
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        ysb = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
+        ysb.grid(row=0, column=1, sticky="ns")
+        self.tree.configure(yscrollcommand=ysb.set)
+        self.tree.bind("<Double-1>", lambda _e: self._apply())
+
+        buttons = ttk.Frame(self, padding=(10, 0, 10, 10))
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="关闭", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="应用", command=self._apply).pack(
+            side="right", padx=6
+        )
+        ttk.Button(buttons, text="删除", command=self._delete).pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(
+            buttons, text="保存当前为预设…", command=self._save_current,
+        ).pack(side="left")
+        self.refresh()
+
+    def refresh(self) -> None:
+        self.tree.delete(*self.tree.get_children())
+        for i, (name, preset) in enumerate(self.app.presets.items()):
+            mode = str(preset.get("crop_mode", "raw"))
+            self.tree.insert(
+                "", "end", iid=str(i),
+                values=(
+                    name,
+                    preset.get("target", ""),
+                    CROP_MODE_LABELS.get(mode, mode),
+                    "是" if preset.get("filters", True) else "否",
+                ),
+            )
+
+    def _selected_name(self) -> str | None:
+        selection = self.tree.selection()
+        if not selection:
+            return None
+        values = self.tree.item(selection[0], "values")
+        return str(values[0]) if values else None
+
+    def _apply(self) -> None:
+        name = self._selected_name()
+        if name:
+            self.app.apply_preset(name)
+            self.destroy()
+
+    def _delete(self) -> None:
+        name = self._selected_name()
+        if not name:
+            return
+        if not messagebox.askyesno("导出预设", f"删除预设「{name}」？", parent=self):
+            return
+        self.app.presets.pop(name, None)
+        self.app._save_presets()
+        self.refresh()
+
+    def _save_current(self) -> None:
+        self.app.save_current_preset()
+        self.refresh()
+
+
+class CacheDialog(tk.Toplevel):
+    """查看并清理可再生的缓存目录。"""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("缓存管理")
+        self.geometry("760x480")
+        self.minsize(640, 360)
+        self.transient(app)
+        self.grab_set()
+        cache = Path(app.cfg.get("cache_dir"))
+        self.items = [
+            ("预览 / 缩放 / 洋葱皮", cache / "preview"),
+            ("播放帧", cache / "playback"),
+            ("播放平滑帧", cache / "playback_fit"),
+            ("统一裁剪结果", cache / "uniform"),
+            ("快速复制临时图", cache / "quick"),
+            ("搜索索引", cache / "search_index.json"),
+        ]
+
+        body = ttk.Frame(self, padding=10)
+        body.pack(fill="both", expand=True)
+        body.rowconfigure(1, weight=1)
+        body.columnconfigure(0, weight=1)
+        ttk.Label(
+            body, text="以下缓存都可以安全清理，下次使用时会自动重建。",
+            foreground="#666",
+        ).grid(row=0, column=0, sticky="w", pady=(0, 6))
+        self.tree = ttk.Treeview(
+            body, columns=("name", "size", "path"),
+            show="headings", selectmode="extended",
+        )
+        for key, text, width, anchor in (
+            ("name", "类型", 180, "w"),
+            ("size", "大小", 90, "e"),
+            ("path", "路径", 420, "w"),
+        ):
+            self.tree.heading(key, text=text)
+            self.tree.column(key, width=width, anchor=anchor,
+                             stretch=(key == "path"))
+        self.tree.grid(row=1, column=0, sticky="nsew")
+        ysb = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
+        ysb.grid(row=1, column=1, sticky="ns")
+        self.tree.configure(yscrollcommand=ysb.set)
+
+        buttons = ttk.Frame(self, padding=(10, 0, 10, 10))
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="关闭", command=self.destroy).pack(side="right")
+        ttk.Button(
+            buttons, text="清理选中", command=self._clear_selected,
+        ).pack(side="right", padx=6)
+        ttk.Button(buttons, text="刷新", command=self.refresh).pack(side="left")
+        self.refresh()
+
+    @staticmethod
+    def _size(path: Path) -> int:
+        if path.is_file():
+            try:
+                return path.stat().st_size
+            except OSError:
+                return 0
+        total = 0
+        try:
+            for p in path.rglob("*"):
+                if p.is_file():
+                    try:
+                        total += p.stat().st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return total
+
+    def refresh(self) -> None:
+        self.tree.delete(*self.tree.get_children())
+        for i, (name, path) in enumerate(self.items):
+            self.tree.insert(
+                "", "end", iid=str(i),
+                values=(name, human_size(self._size(path)), path),
+            )
+
+    def _clear_selected(self) -> None:
+        selected = [self.items[int(iid)] for iid in self.tree.selection()]
+        if not selected:
+            return
+        names = "\n".join(name for name, _ in selected)
+        if not messagebox.askyesno(
+            "缓存管理",
+            f"清理以下缓存？\n{names}\n\n下次使用时会自动重建。",
+            parent=self,
+        ):
+            return
+        for name, path in selected:
+            try:
+                if path.is_dir():
+                    shutil.rmtree(path, ignore_errors=True)
+                elif path.exists():
+                    path.unlink()
+                self.app.log(f"已清理缓存：{name} {path}")
+            except Exception as exc:
+                self.app.log(f"清理缓存失败：{path}：{exc}")
+        self.refresh()
 
 
 class SettingsDialog(tk.Toplevel):
