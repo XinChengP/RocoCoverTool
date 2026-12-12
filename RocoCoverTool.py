@@ -52,7 +52,7 @@ from tkinter.scrolledtext import ScrolledText
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "1.8.2"
+APP_VERSION = "1.8.3"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 PRESETS_PATH = BASE_DIR / "presets.json"
@@ -666,6 +666,85 @@ def fix_layer_seams(layers: list[tuple[Path, str]], full_png: Path,
             if on_progress:
                 on_progress(done, total, name)
     return True, [item for item in fixed if item], ""
+
+
+def build_layered_svg(frame_svg: Path, out_svg: Path, tool: Toolchain,
+                      margin: float = 0.015) -> tuple[bool, int, str]:
+    """把当前帧写成单个多组 SVG：每个部件一个 <g>，保留矢量路径。"""
+    frame_svg = Path(frame_svg)
+    out_svg = Path(out_svg)
+    try:
+        root = ET.parse(str(frame_svg)).getroot()
+    except Exception as exc:
+        return False, 0, str(exc)
+    root_g = root.find(SVG + "g")
+    defs = root.find(SVG + "defs")
+    layers = analyze_frame_layers(frame_svg)
+    if not layers:
+        return False, 0, "没有拆出图层"
+    all_uses = list(root.iter(SVG + "use"))
+
+    def transform_of(el) -> str:
+        parts = []
+        x = el.get("x")
+        y = el.get("y")
+        if x or y:
+            parts.append(f"translate({x or '0'},{y or '0'})")
+        tr = el.get("transform")
+        if tr:
+            parts.append(tr)
+        return " ".join(parts)
+
+    box = tool.native_bbox(frame_svg)
+    if box is None:
+        cw, ch = Toolchain._svg_canvas_size(frame_svg)
+        box = (0.0, 0.0, float(cw), float(ch))
+    bx, by, bw, bh = box
+    m = margin * max(bw, bh)
+    bx -= m
+    by -= m
+    bw += 2 * m
+    bh += 2 * m
+
+    ET.register_namespace("", SVG_NS)
+    ET.register_namespace("xlink", XLINK_NS)
+    ET.register_namespace("ffdec", FFDEC_NS)
+    new_root = ET.Element(SVG + "svg", dict(root.attrib))
+    new_root.set("width", f"{bw:.3f}px")
+    new_root.set("height", f"{bh:.3f}px")
+    new_root.set("viewBox", f"{bx:.4f} {by:.4f} {bw:.4f} {bh:.4f}")
+    if defs is not None:
+        new_root.append(copy.deepcopy(defs))
+    for i, layer in enumerate(layers):
+        group = ET.SubElement(
+            new_root, SVG + "g",
+            {"id": f"layer_{i + 1:02d}", "data-name": layer.name},
+        )
+        title = ET.SubElement(group, SVG + "title")
+        title.text = layer.name
+        parent = group
+        if root_g is not None:
+            tr = transform_of(root_g)
+            if tr:
+                parent = ET.SubElement(parent, SVG + "g", {"transform": tr})
+        for ai in reversed(layer.ancestors):
+            if ai < 0 or ai >= len(all_uses):
+                continue
+            tr = transform_of(all_uses[ai])
+            if tr:
+                parent = ET.SubElement(parent, SVG + "g", {"transform": tr})
+        target = all_uses[layer.index] if 0 <= layer.index < len(all_uses) else None
+        if target is None:
+            continue
+        parent.append(copy.deepcopy(target))
+    try:
+        out_svg.parent.mkdir(parents=True, exist_ok=True)
+        out_svg.write_bytes(ET.tostring(
+            new_root, encoding="utf-8", xml_declaration=True
+        ))
+    except Exception as exc:
+        return False, 0, str(exc)
+    return True, len(layers), ""
 
 
 def assemble_layered_psd(layers: list[tuple[Path, str]], out_psd: Path,
@@ -3591,6 +3670,7 @@ class App(tk.Tk):
         self.bind("<Control-Shift-C>", lambda _e: self.copy_current_frame())
         self.bind("<Control-Shift-P>", lambda _e: self.open_current_in_photoshop())
         self.bind("<Control-Shift-T>", lambda _e: self.export_contact_sheet())
+        self.bind("<Control-Shift-L>", lambda _e: self.export_layered_svg())
         self.bind("<Control-Shift-F>", lambda _e: self.open_global_search())
         self.bind("<Control-bracketleft>", lambda _e: self._set_range_boundary("start"))
         self.bind("<Control-bracketright>", lambda _e: self._set_range_boundary("end"))
@@ -3679,6 +3759,10 @@ class App(tk.Tk):
         file_menu.add_command(
             label="导出帧接触表…", command=self.export_contact_sheet,
             accelerator="Ctrl+Shift+T",
+        )
+        file_menu.add_command(
+            label="导出分层 SVG…", command=self.export_layered_svg,
+            accelerator="Ctrl+Shift+L",
         )
         file_menu.add_command(label="收藏夹…", command=self.show_favorites)
         file_menu.add_separator()
@@ -5747,6 +5831,24 @@ class App(tk.Tk):
             messagebox.showerror(APP_TITLE, "无法计算统一裁剪范围。")
         return crop
 
+    def _frame_crop(self, frame_svg: Path,
+                    margin: float = 0.015) -> tuple[int, int, int, int] | None:
+        box = self.tool.native_bbox(frame_svg)
+        if box is None:
+            return None
+        cw, ch = Toolchain._svg_canvas_size(frame_svg)
+        x, y, w, h = (float(v) for v in box)
+        m = margin * max(w, h)
+        bx = max(0.0, x - m)
+        by = max(0.0, y - m)
+        bx2 = min(float(cw), x + w + m)
+        by2 = min(float(ch), y + h + m)
+        bw = max(1, int(round(bx2 - bx)))
+        bh = max(1, int(round(by2 - by)))
+        bx = max(0, min(cw - bw, int(round(bx))))
+        by = max(0, min(ch - bh, int(round(by))))
+        return bx, by, bw, bh
+
     def export_current(self) -> None:
         if self.busy:
             return
@@ -6068,6 +6170,46 @@ class App(tk.Tk):
         )
         self.worker.start()
 
+    def export_layered_svg(self) -> None:
+        if self.busy:
+            return
+        if self.current_anim is None or not self.current_anim.frames:
+            messagebox.showinfo(APP_TITLE, "请先选择一个动画。")
+            return
+        if self.playing:
+            self.pause_playback(update_preview=False)
+        anim = self.current_anim
+        index = self.current_frame_index
+        frame = anim.frames[index]
+        frame_no = frame.stem if frame.stem.isdigit() else str(index + 1)
+        out_dir = self._export_out_dir() / "SVG"
+        out_path = out_dir / (
+            f"{anim.file_label}_{anim.sprite_id}_f{int(frame_no):03d}_layers.svg"
+        )
+        if out_path.exists() and not messagebox.askyesno(
+            APP_TITLE, f"{out_path.name} 已存在，覆盖吗？"
+        ):
+            return
+        self.status_var.set("生成分层 SVG…")
+        self.log(f"生成分层 SVG：{out_path}")
+        try:
+            self.update_idletasks()
+        except Exception:
+            pass
+        ok, count, msg = build_layered_svg(frame, out_path, self.tool)
+        if ok:
+            self.status_var.set(f"分层 SVG 已导出 · {count} 组")
+            self.log(
+                f"分层 SVG 已导出：{count} 组（矢量；Illustrator/Inkscape "
+                f"按组编辑，Photoshop 会作为一个智能对象）"
+            )
+            if messagebox.askyesno(APP_TITLE, "分层 SVG 已导出，打开目录吗？"):
+                self._open_path(out_dir)
+        else:
+            self.status_var.set("分层 SVG 导出失败")
+            self.log(f"分层 SVG 导出失败：{msg}")
+            messagebox.showerror(APP_TITLE, f"分层 SVG 导出失败：{msg}")
+
     def export_contact_sheet(self) -> None:
         if self.busy:
             return
@@ -6172,7 +6314,9 @@ class App(tk.Tk):
             return
 
         mode = self._crop_mode()
-        if mode == "uniform":
+        if bool(result.get("crop_to_content", True)):
+            crop = self._frame_crop(frame_svg)
+        elif mode == "uniform":
             crop = self._uniform_crop(anim)
             if crop is None:
                 return
@@ -7510,6 +7654,7 @@ class PsdDialog(tk.Toplevel):
         self.seams_var = tk.BooleanVar(value=True)
         self.classify_var = tk.BooleanVar(value=True)
         self.main_only_var = tk.BooleanVar(value=False)
+        self.crop_to_content_var = tk.BooleanVar(value=True)
 
         body = ttk.Frame(self, padding=12)
         body.pack(fill="both", expand=True)
@@ -7541,15 +7686,19 @@ class PsdDialog(tk.Toplevel):
             body, text="只导出主体层（过滤小特效/细节）",
             variable=self.main_only_var,
         ).grid(row=5, column=1, columnspan=2, sticky="w", pady=(2, 0))
+        ttk.Checkbutton(
+            body, text="裁剪到当前帧内容（推荐，避免空白舞台）",
+            variable=self.crop_to_content_var,
+        ).grid(row=6, column=1, columnspan=2, sticky="w", pady=(2, 0))
 
         ttk.Label(
             body,
             text=f"当前帧可拆出约 {layer_count} 个图层；合成由 Photoshop 完成。",
             foreground="#666",
-        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ).grid(row=7, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         buttons = ttk.Frame(body)
-        buttons.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        buttons.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
         ttk.Button(buttons, text="开始导出", command=self._ok).pack(side="right", padx=6)
 
@@ -7565,6 +7714,7 @@ class PsdDialog(tk.Toplevel):
             "fix_seams": bool(self.seams_var.get()),
             "classify_layers": bool(self.classify_var.get()),
             "main_only": bool(self.main_only_var.get()),
+            "crop_to_content": bool(self.crop_to_content_var.get()),
         }
         self.destroy()
 
