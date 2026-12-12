@@ -52,7 +52,7 @@ from tkinter.scrolledtext import ScrolledText
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "1.8"
+APP_VERSION = "1.8.1"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 PRESETS_PATH = BASE_DIR / "presets.json"
@@ -3447,6 +3447,7 @@ class App(tk.Tk):
         self.loop_var = tk.BooleanVar(value=True)
         self.checker_var = tk.BooleanVar(value=True)
         self.onion_var = tk.BooleanVar(value=False)
+        self.keep_zoom_play_var = tk.BooleanVar(value=False)
         self.range_enabled_var = tk.BooleanVar(value=False)
         self.range_start_var = tk.IntVar(value=1)
         self.range_end_var = tk.IntVar(value=1)
@@ -3955,8 +3956,8 @@ class App(tk.Tk):
             tools, text="洋葱皮", variable=self.onion_var,
             command=self._on_onion,
         ).pack(side="left", padx=(4, 0))
-        ttk.Button(
-            tools, text="重置视图", command=self.preview_view.reset_view,
+        ttk.Checkbutton(
+            tools, text="保持缩放", variable=self.keep_zoom_play_var,
         ).pack(side="right")
 
         export_box = ttk.LabelFrame(frame, text="导出设置", padding=(6, 2))
@@ -4860,11 +4861,12 @@ class App(tk.Tk):
         if not self.play_frames:
             return
         self._cancel_hd_preview()
-        if (abs(self.preview_view.zoom - 1.0) > 0.01
-                or abs(self.preview_view.pan_x) > 0.5
-                or abs(self.preview_view.pan_y) > 0.5):
+        if (not self.keep_zoom_play_var.get()
+                and (abs(self.preview_view.zoom - 1.0) > 0.01
+                     or abs(self.preview_view.pan_x) > 0.5
+                     or abs(self.preview_view.pan_y) > 0.5)):
             self.preview_view.fit_to_window()
-            self.log("播放已恢复适应视图（缩放查看请先暂停）")
+            self.log("播放已恢复适应视图（可勾选「保持缩放」放大播放）")
         if self.range_enabled_var.get():
             start, end = self._range()
             if not (start <= self.current_frame_index <= end):
@@ -4885,7 +4887,8 @@ class App(tk.Tk):
                 f"播放中 · {fps:.0f} fps · 区段 {start + 1}–{end + 1}"
             )
         else:
-            self.status_var.set(f"播放中 · {fps:.0f} fps")
+            suffix = " · 放大播放" if self.preview_view.zoom != 1.0 else ""
+            self.status_var.set(f"播放中 · {fps:.0f} fps{suffix}")
         self._play_after = self.after(self.play_interval, self._play_tick)
 
     def _play_tick(self) -> None:
