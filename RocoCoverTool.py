@@ -52,7 +52,7 @@ from tkinter.scrolledtext import ScrolledText
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "1.8.1"
+APP_VERSION = "1.8.2"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 PRESETS_PATH = BASE_DIR / "presets.json"
@@ -695,20 +695,26 @@ __FILES__
 var names = [
 __NAMES__
 ];
-for (var i = 0; i < files.length; i++) {
-    var src = app.open(new File(files[i]));
-    var lyr = src.activeLayer.duplicate(doc, ElementPlacement.PLACEATBEGINNING);
+try {
+    for (var i = 0; i < files.length; i++) {
+        var src = app.open(new File(files[i]));
+        try {
+            var lyr = src.activeLayer.duplicate(doc, ElementPlacement.PLACEATBEGINNING);
+            app.activeDocument = doc;
+            doc.activeLayer.name = names[i];
+        } finally {
+            try { src.close(SaveOptions.DONOTSAVECHANGES); } catch (e) {}
+        }
+    }
+    try { baseLayer.remove(); } catch (e) {}
     app.activeDocument = doc;
-    doc.activeLayer.name = names[i];
-    src.close(SaveOptions.DONOTSAVECHANGES);
+    var opts = new PhotoshopSaveOptions();
+    opts.layers = true;
+    opts.embedColorProfile = true;
+    doc.saveAs(new File(__OUT__), opts, true);
+} finally {
+    try { doc.close(SaveOptions.DONOTSAVECHANGES); } catch (e) {}
 }
-try { baseLayer.remove(); } catch (e) {}
-app.activeDocument = doc;
-var opts = new PhotoshopSaveOptions();
-opts.layers = true;
-opts.embedColorProfile = true;
-doc.saveAs(new File(__OUT__), opts, true);
-doc.close(SaveOptions.DONOTSAVECHANGES);
 """
     script = (script.replace("__WIDTH__", str(width))
                     .replace("__HEIGHT__", str(height))
@@ -720,14 +726,34 @@ doc.close(SaveOptions.DONOTSAVECHANGES);
     safe_jsx = str(jsx.resolve()).replace("'", "''")
     ps_lines = [
         "$ErrorActionPreference='Stop'",
+        "$before = @(Get-Process Photoshop -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)",
+        "$newPids = @()",
+        "$err = ''",
         "try {",
         "  $ps = New-Object -ComObject Photoshop.Application",
-        "  $ps.Visible = $false",
+        "  $after = @(Get-Process Photoshop -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)",
+        "  $newPids = @($after | Where-Object { $before -notcontains $_ })",
+        "  $tries = 0",
+        "  while ($before.Count -eq 0 -and $newPids.Count -eq 0 -and $tries -lt 25) {",
+        "    Start-Sleep -Milliseconds 200",
+        "    $after = @(Get-Process Photoshop -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)",
+        "    $newPids = @($after | Where-Object { $before -notcontains $_ })",
+        "    $tries++",
+        "  }",
+        "  if ($newPids.Count -gt 0) { $ps.Visible = $false }",
         f"  $ps.DoJavaScriptFile('{safe_jsx}')",
         "} catch {",
-        "  Write-Output ('ERR: ' + $_.Exception.Message)",
-        "  exit 1",
+        "  $err = $_.Exception.Message",
+        "} finally {",
+        "  if ($newPids.Count -gt 0) {",
+        "    try { $ps.Quit() } catch {}",
+        "    Start-Sleep -Milliseconds 500",
+        "    foreach ($procId in $newPids) {",
+        "      Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue",
+        "    }",
+        "  }",
         "}",
+        "if ($err) { Write-Output ('ERR: ' + $err); exit 1 }",
     ]
     ps1.write_text(chr(10).join(ps_lines), encoding="utf-8")
     try:
@@ -3668,6 +3694,9 @@ class App(tk.Tk):
         tool_menu.add_command(
             label="保存当前为导出预设…", command=self.save_current_preset,
         )
+        tool_menu.add_command(
+            label="结束后台 Photoshop…", command=self.cleanup_photoshop,
+        )
         tool_menu.add_command(label="设置…", command=self.open_settings)
         tool_menu.add_command(label="打开缓存目录", command=self.open_cache_dir)
         tool_menu.add_command(label="缓存管理…", command=self.open_cache_dialog)
@@ -6410,6 +6439,40 @@ class App(tk.Tk):
                 subprocess.Popen(["xdg-open", str(path)])
         except Exception as exc:
             messagebox.showerror(APP_TITLE, f"无法打开目录：{exc}")
+
+    def cleanup_photoshop(self) -> None:
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "@(Get-Process Photoshop -ErrorAction SilentlyContinue).Count"],
+                capture_output=True, text=True, timeout=20,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            count = int((proc.stdout or "0").strip() or "0")
+        except Exception:
+            count = 0
+        if count <= 0:
+            messagebox.showinfo(APP_TITLE, "当前没有正在运行的 Photoshop 进程。")
+            return
+        if not messagebox.askyesno(
+            APP_TITLE,
+            f"检测到 {count} 个 Photoshop 进程。\n\n"
+            "强制结束会丢失其中未保存的文档。\n"
+            "确认结束所有 Photoshop 进程吗？",
+        ):
+            return
+        try:
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "Stop-Process -Name Photoshop -Force -ErrorAction SilentlyContinue"],
+                capture_output=True, text=True, timeout=30,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            self.status_var.set("已结束 Photoshop 进程")
+            self.log("已结束后台 Photoshop 进程")
+        except Exception as exc:
+            messagebox.showerror(APP_TITLE, f"结束 Photoshop 失败：{exc}")
+
 
     def open_settings(self) -> None:
         if self.busy:
