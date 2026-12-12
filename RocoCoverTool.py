@@ -52,7 +52,7 @@ from tkinter.scrolledtext import ScrolledText
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "1.8.3"
+APP_VERSION = "1.8.4"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 PRESETS_PATH = BASE_DIR / "presets.json"
@@ -3670,7 +3670,7 @@ class App(tk.Tk):
         self.bind("<Control-Shift-C>", lambda _e: self.copy_current_frame())
         self.bind("<Control-Shift-P>", lambda _e: self.open_current_in_photoshop())
         self.bind("<Control-Shift-T>", lambda _e: self.export_contact_sheet())
-        self.bind("<Control-Shift-L>", lambda _e: self.export_layered_svg())
+        self.bind("<Control-Shift-L>", lambda _e: self.export_layered_vector())
         self.bind("<Control-Shift-F>", lambda _e: self.open_global_search())
         self.bind("<Control-bracketleft>", lambda _e: self._set_range_boundary("start"))
         self.bind("<Control-bracketright>", lambda _e: self._set_range_boundary("end"))
@@ -3761,7 +3761,8 @@ class App(tk.Tk):
             accelerator="Ctrl+Shift+T",
         )
         file_menu.add_command(
-            label="导出分层 SVG…", command=self.export_layered_svg,
+            label="导出分层矢量（SVG / FLA）…",
+            command=self.export_layered_vector,
             accelerator="Ctrl+Shift+L",
         )
         file_menu.add_command(label="收藏夹…", command=self.show_favorites)
@@ -6170,6 +6171,47 @@ class App(tk.Tk):
         )
         self.worker.start()
 
+    def export_layered_vector(self) -> None:
+        if self.busy:
+            return
+        if self.current_anim is None or not self.current_anim.frames:
+            messagebox.showinfo(APP_TITLE, "请先选择一个动画。")
+            return
+        dialog = LayeredVectorDialog(self, self.current_anim)
+        self.wait_window(dialog)
+        if dialog.result == "svg":
+            self.export_layered_svg()
+        elif dialog.result == "fla":
+            self.export_current_fla()
+
+    def export_current_fla(self) -> None:
+        if self.busy:
+            return
+        if self.current_job is None or self.current_anim is None:
+            messagebox.showinfo(APP_TITLE, "请先加载一个动画。")
+            return
+        if not self.tool.ffdec_ok:
+            messagebox.showerror(APP_TITLE, "未找到 FFDec，请先在「设置」里指定 ffdec-cli.exe。")
+            self.open_settings()
+            return
+        if self.source_mode_var.get():
+            out_dir = self.current_job.path.parent / self._source_subdir() / "FLA"
+        else:
+            out_dir = Path(self.out_dir_var.get()) / "FLA" / self._pet_folder_name()
+        if not self._confirm_disk_space(out_dir, 1200, "导出当前动画 FLA"):
+            return
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self.stop_event = threading.Event()
+        self.set_busy(True)
+        self.log(
+            f"开始导出 FLA：{self.current_anim.display_name}（整段动画）→ {out_dir}"
+        )
+        self.worker = FlaWorker(
+            self, self.tool, self.current_job.path, out_dir, self.stop_event,
+            animation=self.current_anim, selected_mode=True,
+        )
+        self.worker.start()
+
     def export_layered_svg(self) -> None:
         if self.busy:
             return
@@ -7551,6 +7593,54 @@ class FavoritesDialog(tk.Toplevel):
 
     def _export_all(self) -> None:
         self.app.export_favorites()
+        self.destroy()
+
+
+class LayeredVectorDialog(tk.Toplevel):
+    """选择当前帧分层 SVG 或当前动画 FLA。"""
+
+    def __init__(self, app, anim: SpriteAnimation):
+        super().__init__(app)
+        self.app = app
+        self.result: str | None = None
+        self.title("导出分层矢量")
+        self.resizable(False, False)
+        self.transient(app)
+        self.grab_set()
+        self.choice = tk.StringVar(value="svg")
+
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=1)
+        ttk.Label(
+            body, text=f"{anim.display_name} · 第 {app.current_frame_index + 1} 帧",
+            font=("Microsoft YaHei UI", 10, "bold"),
+        ).grid(row=0, column=0, sticky="w", pady=(0, 8))
+        ttk.Radiobutton(
+            body, text="当前帧 → 分层 SVG（每个部件一个组）",
+            value="svg", variable=self.choice,
+        ).grid(row=1, column=0, sticky="w")
+        ttk.Label(
+            body, text="单文件、矢量、画布裁到内容；Illustrator / Inkscape 按组编辑。",
+            foreground="#666",
+        ).grid(row=2, column=0, sticky="w", padx=(22, 0), pady=(0, 8))
+        ttk.Radiobutton(
+            body, text="当前动画 → FLA（整段时间轴，Animate 可编辑）",
+            value="fla", variable=self.choice,
+        ).grid(row=3, column=0, sticky="w")
+        ttk.Label(
+            body, text="由 FFDec 重建工程并裁剪依赖，单只约 20 秒–2 分钟；包含整段动画帧。",
+            foreground="#666",
+        ).grid(row=4, column=0, sticky="w", padx=(22, 0))
+        buttons = ttk.Frame(body)
+        buttons.grid(row=5, column=0, sticky="ew", pady=(12, 0))
+        ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="继续", command=self._ok).pack(
+            side="right", padx=6
+        )
+
+    def _ok(self) -> None:
+        self.result = self.choice.get()
         self.destroy()
 
 
