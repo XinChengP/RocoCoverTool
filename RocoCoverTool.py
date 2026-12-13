@@ -4,13 +4,15 @@
 洛克封面工具
 =============
 
-把洛克王国宠物/场景 SWF 里的每个 Sprite 动画解包成矢量 SVG，
+把洛克王国宠物/场景 SWF 或 FLA 里的动画解析成矢量 SVG，
 在界面里逐帧预览，再按指定尺寸导出透明 PNG。
 
 优点：
   - 不再需要「硕思闪客 → 导出 FLA → Animate 选帧导出」的重复点击；
   - 3313 这类 200KB 的 SWF 全量解包约 10 秒；
   - 6K 单帧导出约 10–15 秒，画质为矢量放大；
+  - 支持直接添加 XFL/ZIP 格式 FLA；旧版二进制 FLA 会从同目录
+    SWF 里提取对应 sprite N；
   - 保留「导出 FLA」按钮，需要编辑工程时可回退到 Animate。
 
 依赖：
@@ -50,9 +52,11 @@ from statistics import median
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.scrolledtext import ScrolledText
 
+from xfl_source import export_fla_to_svg, read_fla_meta
+
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "1.8.4"
+APP_VERSION = "1.9.0"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 PRESETS_PATH = BASE_DIR / "presets.json"
@@ -391,6 +395,17 @@ def analyze_frame_layers(frame_svg: Path, label_map: dict[int, str] | None = Non
     """把当前帧拆成部件图层（按 SVG 里的 use 层级选一层）。"""
     root = ET.parse(str(frame_svg)).getroot()
     defs = {el.get("id"): el for el in root.iter(SVG + "g") if el.get("id")}
+    fla_groups = [
+        el for el in root.iter(SVG + "g")
+        if el.get("data-fla-layer") == "1"
+    ]
+    if fla_groups:
+        layers: list[FrameLayer] = []
+        for i, group in enumerate(fla_groups):
+            name = group.get("data-name") or f"部件_{i + 1:02d}"
+            name = re.sub(r'[\/:*?"<>|]', "_", name)
+            layers.append(FrameLayer(i, "", f"{i + 1:02d}_{name}", [], []))
+        return layers
     root_g = root.find(SVG + "g")
     if root_g is None:
         return []
@@ -495,10 +510,19 @@ def render_frame_layers(frame_svg: Path, layers: list[FrameLayer], tool,
                 return False, [], dims, "已取消"
             root = copy.deepcopy(base)
             uses = list(root.iter(SVG + "use"))
-            visible = set(layer.ancestors) | set(layer.subtree)
-            for j, use in enumerate(uses):
-                if j not in visible:
-                    use.set("display", "none")
+            fla_groups = [
+                el for el in root.iter(SVG + "g")
+                if el.get("data-fla-layer") == "1"
+            ]
+            if fla_groups and not uses:
+                for j, group in enumerate(fla_groups):
+                    if j != layer.index:
+                        group.set("display", "none")
+            else:
+                visible = set(layer.ancestors) | set(layer.subtree)
+                for j, use in enumerate(uses):
+                    if j not in visible:
+                        use.set("display", "none")
 
             ET.register_namespace("", SVG_NS)
             variant = out_dir / f"layer_{i:03d}.svg"
@@ -683,6 +707,10 @@ def build_layered_svg(frame_svg: Path, out_svg: Path, tool: Toolchain,
     if not layers:
         return False, 0, "没有拆出图层"
     all_uses = list(root.iter(SVG + "use"))
+    fla_groups = [
+        el for el in root.iter(SVG + "g")
+        if el.get("data-fla-layer") == "1"
+    ]
 
     def transform_of(el) -> str:
         parts = []
@@ -733,6 +761,10 @@ def build_layered_svg(frame_svg: Path, out_svg: Path, tool: Toolchain,
             tr = transform_of(all_uses[ai])
             if tr:
                 parent = ET.SubElement(parent, SVG + "g", {"transform": tr})
+        if fla_groups:
+            if 0 <= layer.index < len(fla_groups):
+                parent.append(copy.deepcopy(fla_groups[layer.index]))
+            continue
         target = all_uses[layer.index] if 0 <= layer.index < len(all_uses) else None
         if target is None:
             continue
@@ -1291,7 +1323,8 @@ class Toolchain:
     # -- 解包 ---------------------------------------------------------
 
     def export_svg(self, swf: Path, out_dir: Path, on_line=None,
-                   cancel: threading.Event | None = None) -> tuple[bool, str]:
+                   cancel: threading.Event | None = None,
+                   select_id: int | None = None) -> tuple[bool, str]:
         if not self.ffdec_ok:
             return False, "未配置 FFDec（ffdec-cli.exe）"
 
@@ -1306,9 +1339,10 @@ class Toolchain:
             except OSError:
                 pass
 
-        cmd = [
-            self.ffdec,
-            "-config", "export.zoom=1",
+        cmd = [self.ffdec, "-config", "export.zoom=1"]
+        if select_id is not None:
+            cmd += ["-selectid", str(select_id)]
+        cmd += [
             "-format", "sprite:svg",
             "-export", "sprite",
             str(out_dir),
@@ -1613,7 +1647,10 @@ class Toolchain:
 
 def cache_dir_for(swf: Path, cache_root: Path) -> Path:
     stat = swf.stat()
-    digest = hashlib.md5(f"{stat.st_size}:{stat.st_mtime_ns}".encode("utf-8")).hexdigest()[:8]
+    tag = "|xfl2" if Path(swf).suffix.lower() == ".fla" else ""
+    digest = hashlib.md5(
+        f"{stat.st_size}:{stat.st_mtime_ns}{tag}".encode("utf-8")
+    ).hexdigest()[:8]
     return Path(cache_root) / f"{safe_name(swf.stem, 40)}_{digest}"
 
 
@@ -1740,6 +1777,7 @@ class SpriteAnimation:
     label: str
     path: Path
     frames: list[Path]
+    priority: int = 0
 
     @property
     def cn_name(self) -> str:
@@ -1778,14 +1816,15 @@ class SpriteAnimation:
             )
             if not frames:
                 continue
-            animations.append(cls(sprite_id, label, child, frames))
+            priority = -1 if sprite_id == 0 and len(frames) > 1 else 0
+            animations.append(cls(sprite_id, label, child, frames, priority))
         return animations
 
     @staticmethod
     def sort_key(anim: "SpriteAnimation"):
         cn = anim.cn_name if anim.label else ""
         order = ANIMATION_CN_ORDER.get(cn, 90 if anim.label else 100)
-        return (0 if anim.label else 1, order, cn.lower(), anim.sprite_id)
+        return (0 if anim.label else 1, anim.priority, order, cn.lower(), anim.sprite_id)
 
     @staticmethod
     def default_score(anim: "SpriteAnimation"):
@@ -1800,7 +1839,7 @@ class SpriteAnimation:
             rank = 3
         else:
             rank = 4
-        return (rank, -len(anim.frames), label)
+        return (anim.priority, rank, -len(anim.frames), label)
 
 
 def playback_cache_dir(anim: SpriteAnimation, cache_root: Path, long_edge: int = 420) -> Path:
@@ -1953,6 +1992,10 @@ class SwfJob:
     status: str = "待解包"
     progress: str = ""
     frame_rate: float = 24.0
+    # Older binary FLA files cannot be decoded natively.  When the filename
+    # is "sprite 74.fla" and a SWF exists nearby, use that sprite as source.
+    proxy_swf: Path | None = None
+    proxy_sprite: int | None = None
 
     @property
     def meta_path(self) -> Path:
@@ -1999,13 +2042,71 @@ class SwfJob:
             pass
 
 
+def is_binary_fla(path: Path) -> bool:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(8).startswith(bytes.fromhex("d0cf11e0a1b11ae1"))
+    except OSError:
+        return False
+
+
+def _proxy_sprite_id(path: Path) -> int | None:
+    match = re.search(r"sprite\s*(\d+)", Path(path).stem, re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+def find_proxy_swf(fla: Path, sprite_id: int | None) -> Path | None:
+    """Find the SWF that a 硕思/Flash "sprite N.fla" was exported from."""
+    fla = Path(fla)
+    candidates: list[Path] = []
+    base = fla.parent
+    for _depth in range(5):
+        try:
+            candidates.extend(sorted(base.glob("*.swf")))
+        except OSError:
+            pass
+        if candidates:
+            break
+        if base.parent == base:
+            break
+        base = base.parent
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    # Prefer a SWF whose stem appears in the FLA's path, then the largest.
+    path_text = str(fla.parent).lower()
+    def score(p: Path):
+        stem = p.stem.lower()
+        return (0 if stem and stem in path_text else 1, -p.stat().st_size)
+    try:
+        return sorted(candidates, key=score)[0]
+    except OSError:
+        return candidates[0]
+
+
 def make_job(swf: Path, cache_root: Path) -> SwfJob:
     cdir = cache_dir_for(swf, cache_root)
+    source = Path(swf)
+    proxy_swf = None
+    proxy_sprite = None
+    if source.suffix.lower() == ".fla":
+        if is_binary_fla(source):
+            proxy_sprite = _proxy_sprite_id(source)
+            if proxy_sprite is not None:
+                proxy_swf = find_proxy_swf(source, proxy_sprite)
+            frame_rate = read_swf_frame_rate(proxy_swf) if proxy_swf else 24.0
+        else:
+            frame_rate, _width, _height = read_fla_meta(source)
+    else:
+        frame_rate = read_swf_frame_rate(source)
     return SwfJob(
-        path=Path(swf),
+        path=source,
         cache_dir=cdir,
         svg_dir=cdir / "svg",
-        frame_rate=read_swf_frame_rate(swf),
+        frame_rate=frame_rate,
+        proxy_swf=proxy_swf,
+        proxy_sprite=proxy_sprite,
     )
 
 
@@ -2143,11 +2244,38 @@ class ExtractWorker(threading.Thread):
 
             try:
                 job.meta_path.unlink(missing_ok=True)
-                ok, msg = self.tool.export_svg(
-                    job.path, job.svg_dir,
-                    on_line=lambda line, j=job: self._line(j, line),
-                    cancel=self.stop_event,
-                )
+                if job.proxy_swf is not None and job.proxy_sprite is not None:
+                    self.app.post((
+                        "log",
+                        f"二进制 FLA：改用 {job.proxy_swf.name} 的 "
+                        f"DefineSprite_{job.proxy_sprite} 作为动画源",
+                    ))
+                    ok, msg = self.tool.export_svg(
+                        job.proxy_swf, job.svg_dir,
+                        on_line=lambda line, j=job: self._line(j, line),
+                        cancel=self.stop_event,
+                        select_id=job.proxy_sprite,
+                    )
+                elif job.path.suffix.lower() == ".fla":
+                    last_pct = [-1]
+
+                    def _fla_progress(done, total, label, j=job):
+                        pct = int(done * 100 / max(1, total))
+                        if pct != last_pct[0]:
+                            last_pct[0] = pct
+                            self.app.post(("job_state", j, "解包中", f"{done}/{total}"))
+
+                    ok, msg = export_fla_to_svg(
+                        job.path, job.svg_dir, job.cache_dir / "fla_assets",
+                        on_progress=_fla_progress,
+                        stop_event=self.stop_event,
+                    )
+                else:
+                    ok, msg = self.tool.export_svg(
+                        job.path, job.svg_dir,
+                        on_line=lambda line, j=job: self._line(j, line),
+                        cancel=self.stop_event,
+                    )
             except Exception as exc:
                 ok, msg = False, str(exc)
 
@@ -2159,6 +2287,16 @@ class ExtractWorker(threading.Thread):
                 break
 
             if ok:
+                if job.proxy_sprite is not None:
+                    plain = job.svg_dir / f"DefineSprite_{job.proxy_sprite}"
+                    labeled = job.svg_dir / (
+                        f"DefineSprite_{job.proxy_sprite}_sprite {job.proxy_sprite}"
+                    )
+                    if plain.is_dir() and not labeled.exists():
+                        try:
+                            plain.rename(labeled)
+                        except OSError:
+                            pass
                 job.scan()
                 if not job.animations:
                     job.status = "失败 · 无动画"
@@ -3743,7 +3881,7 @@ class App(tk.Tk):
     def _build_menu(self) -> None:
         menubar = tk.Menu(self)
         file_menu = tk.Menu(menubar, tearoff=0)
-        file_menu.add_command(label="添加 SWF…", command=self.add_swfs)
+        file_menu.add_command(label="添加 SWF / FLA…", command=self.add_swfs)
         file_menu.add_command(label="添加文件夹…", command=self.add_folder)
         file_menu.add_separator()
         file_menu.add_command(label="选择输出目录…", command=self.choose_output_dir)
@@ -3802,7 +3940,7 @@ class App(tk.Tk):
             bar.grid_columnconfigure(col, weight=0)
         bar.grid_columnconfigure(6, weight=1)
 
-        self.btn_add_swf = ttk.Button(bar, text="添加 SWF", command=self.add_swfs)
+        self.btn_add_swf = ttk.Button(bar, text="添加 SWF/FLA", command=self.add_swfs)
         self.btn_add_swf.grid(row=0, column=0, padx=(0, 4))
         self.btn_add_folder = ttk.Button(bar, text="添加文件夹", command=self.add_folder)
         self.btn_add_folder.grid(row=0, column=1, padx=(0, 10))
@@ -3834,7 +3972,7 @@ class App(tk.Tk):
         self._on_output_mode_change()
 
     def _build_queue_pane(self, parent) -> None:
-        frame = ttk.LabelFrame(parent, text="1. SWF 队列", padding=6)
+        frame = ttk.LabelFrame(parent, text="1. SWF / FLA 队列", padding=6)
         frame.pack(fill="both", expand=True)
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
@@ -3865,7 +4003,7 @@ class App(tk.Tk):
 
         summary = ttk.Frame(frame)
         summary.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
-        self.queue_summary_var = tk.StringVar(value="共 0 个 SWF")
+        self.queue_summary_var = tk.StringVar(value="共 0 个 SWF / FLA")
         ttk.Label(summary, textvariable=self.queue_summary_var).pack(side="left")
         ttk.Checkbutton(summary, text="跳过已解包", variable=self.reuse_cache_var).pack(side="right")
 
@@ -3986,7 +4124,7 @@ class App(tk.Tk):
         quick_button("复制帧", self.copy_current_frame)
         quick_button("PS 打开", self.open_current_in_photoshop, 6)
 
-        self.preview_view.set_message("选择一个 SWF，双击队列行加载动画")
+        self.preview_view.set_message("选择一个 SWF / FLA，双击队列行加载动画")
 
         self.frame_info_var = tk.StringVar(value="—")
         ttk.Label(frame, textvariable=self.frame_info_var).grid(
@@ -4157,44 +4295,44 @@ class App(tk.Tk):
         if self.busy:
             return
         paths = filedialog.askopenfilenames(
-            title="选择 SWF",
+            title="选择 SWF / FLA",
             initialdir=self.cfg.get("last_dir"),
-            filetypes=(("Flash 动画", "*.swf"), ("所有文件", "*.*")),
+            filetypes=(("Flash 动画", "*.swf *.fla"), ("所有文件", "*.*")),
         )
         if not paths:
             return
         self.cfg.set("last_dir", str(Path(paths[0]).parent))
         for path in paths:
             self.add_job(Path(path))
-        self.log(f"已加入 {len(paths)} 个 SWF")
+        self.log(f"已加入 {len(paths)} 个 SWF / FLA")
         self.refresh_queue_summary()
 
     def add_folder(self) -> None:
         if self.busy:
             return
-        folder = filedialog.askdirectory(title="选择包含 SWF 的文件夹", initialdir=self.cfg.get("last_dir"))
+        folder = filedialog.askdirectory(title="选择包含 SWF / FLA 的文件夹", initialdir=self.cfg.get("last_dir"))
         if not folder:
             return
         self.cfg.set("last_dir", folder)
         base = Path(folder)
         try:
             paths = sorted(
-                {p.resolve() for p in base.rglob("*") if p.is_file() and p.suffix.lower() == ".swf"},
+                {p.resolve() for p in base.rglob("*") if p.is_file() and p.suffix.lower() in (".swf", ".fla")},
                 key=lambda p: str(p).lower(),
             )
         except OSError as exc:
             messagebox.showerror(APP_TITLE, f"扫描失败：{exc}")
             return
         if not paths:
-            messagebox.showinfo(APP_TITLE, "这个文件夹里没有找到 SWF。")
+            messagebox.showinfo(APP_TITLE, "这个文件夹里没有找到 SWF / FLA。")
             return
         if len(paths) > 30 and not messagebox.askyesno(
-            APP_TITLE, f"找到 {len(paths)} 个 SWF，全部加入队列？"
+            APP_TITLE, f"找到 {len(paths)} 个 SWF / FLA，全部加入队列？"
         ):
             return
         for path in paths:
             self.add_job(path)
-        self.log(f"扫描到 {len(paths)} 个 SWF")
+        self.log(f"扫描到 {len(paths)} 个 SWF / FLA")
         self.refresh_queue_summary()
 
     def add_job(self, path: Path) -> None:
@@ -4206,6 +4344,8 @@ class App(tk.Tk):
         if job.is_cached():
             job.scan()
             job.status = f"已缓存 {len(job.animations)}"
+        elif job.proxy_swf is not None:
+            job.status = f"二进制FLA→{job.proxy_swf.stem}"
         self.jobs[key] = job
         self.job_order.append(job)
         try:
@@ -4234,7 +4374,7 @@ class App(tk.Tk):
 
     def refresh_queue_summary(self) -> None:
         cached = sum(1 for job in self.job_order if job.is_cached())
-        self.queue_summary_var.set(f"共 {len(self.job_order)} 个 SWF，已解包 {cached} 个")
+        self.queue_summary_var.set(f"共 {len(self.job_order)} 个文件，已解包 {cached} 个")
 
     def clear_queue(self) -> None:
         if self.busy:
@@ -4246,10 +4386,10 @@ class App(tk.Tk):
         self.current_job = None
         self.current_anim = None
         self.anim_tree.delete(*self.anim_tree.get_children())
-        self.anim_count_var.set("未加载 SWF")
+        self.anim_count_var.set("未加载文件")
         self.frame_info_var.set("—")
         self.estimate_var.set("预计尺寸：—")
-        self.preview_view.set_message("选择一个 SWF，双击队列行加载动画")
+        self.preview_view.set_message("选择一个 SWF / FLA，双击队列行加载动画")
         self.preview_photo = None
         self.range_enabled_var.set(False)
         self.range_start_var.set(1)
@@ -4274,15 +4414,19 @@ class App(tk.Tk):
             return
         jobs = [j for j in self.job_order if j.path.is_file()]
         if not jobs:
-            messagebox.showinfo(APP_TITLE, "请先添加 SWF。")
+            messagebox.showinfo(APP_TITLE, "请先添加 SWF 或 FLA。")
             return
         self._start_extract(jobs, reuse=self.reuse_cache_var.get(), load_after=None)
 
     def _start_extract(self, jobs: list[SwfJob], reuse: bool, load_after: SwfJob | None) -> None:
-        if not self.tool.ready:
-            if not self.tool.ffdec_ok:
+        needs_ffdec = any(
+            j.path.suffix.lower() == ".swf" or j.proxy_swf is not None
+            for j in jobs
+        )
+        if (needs_ffdec and not self.tool.ffdec_ok) or not self.tool.magick_ok:
+            if needs_ffdec and not self.tool.ffdec_ok:
                 messagebox.showerror(APP_TITLE, "未找到 FFDec，请先在「设置」里指定 ffdec-cli.exe。")
-            elif not self.tool.magick_ok:
+            else:
                 messagebox.showerror(APP_TITLE, "未找到 ImageMagick，请先在「设置」里指定 magick.exe。")
             self.open_settings()
             return
@@ -4290,7 +4434,7 @@ class App(tk.Tk):
         self.stop_event = threading.Event()
         self.set_busy(True)
         self.queue_progress.configure(maximum=max(1, len(jobs)), value=0)
-        self.log(f"开始解包 {len(jobs)} 个 SWF…")
+        self.log(f"开始解包 {len(jobs)} 个文件…")
         self.worker = ExtractWorker(
             self, self.tool, jobs, self.stop_event,
             reuse_cache=reuse, load_after=load_after,
@@ -4304,7 +4448,7 @@ class App(tk.Tk):
             if job.is_cached():
                 job.scan()
             else:
-                if messagebox.askyesno(APP_TITLE, "这个 SWF 还没解包，现在解包吗？\n（约 5–30 秒）"):
+                if messagebox.askyesno(APP_TITLE, "这个文件还没解包，现在解析吗？\n（SWF 约 5–30 秒，FLA 通常几秒）"):
                     self._start_extract([job], reuse=False, load_after=job)
                 return
         self.current_job = job
@@ -4322,7 +4466,7 @@ class App(tk.Tk):
         self.anim_tree.delete(*self.anim_tree.get_children())
         self.anim_map: dict[str, SpriteAnimation] = {}
         if self.current_job is None:
-            self.anim_count_var.set("未加载 SWF")
+            self.anim_count_var.set("未加载文件")
             return
 
         anims = list(self.current_job.animations)
@@ -5434,7 +5578,7 @@ class App(tk.Tk):
 
     def open_global_search(self) -> None:
         if not self.job_order:
-            messagebox.showinfo(APP_TITLE, "请先添加 SWF。")
+            messagebox.showinfo(APP_TITLE, "请先添加 SWF 或 FLA。")
             return
         for job in self.job_order:
             if not job.animations and job.is_cached():
@@ -6190,6 +6334,13 @@ class App(tk.Tk):
         if self.current_job is None or self.current_anim is None:
             messagebox.showinfo(APP_TITLE, "请先加载一个动画。")
             return
+        if self.current_job.path.suffix.lower() == ".fla":
+            messagebox.showinfo(
+                APP_TITLE,
+                "当前队列项本身就是 FLA，已经完成解析。\n"
+                "可以直接预览、导出 PNG/MOV/PSD/分层 SVG；如需原工程请使用源 FLA。",
+            )
+            return
         if not self.tool.ffdec_ok:
             messagebox.showerror(APP_TITLE, "未找到 FFDec，请先在「设置」里指定 ffdec-cli.exe。")
             self.open_settings()
@@ -6462,7 +6613,14 @@ class App(tk.Tk):
         if self.busy:
             return
         if self.current_job is None:
-            messagebox.showinfo(APP_TITLE, "请先加载一个 SWF。")
+            messagebox.showinfo(APP_TITLE, "请先加载一个 SWF 或 FLA。")
+            return
+        if self.current_job.path.suffix.lower() == ".fla":
+            messagebox.showinfo(
+                APP_TITLE,
+                "当前队列项本身就是 FLA，不需要再用 FFDec 重建。\n"
+                "可直接预览并导出 PNG/MOV/PSD/分层 SVG。",
+            )
             return
         if not self.tool.ffdec_ok:
             messagebox.showerror(APP_TITLE, "未找到 FFDec，请先在「设置」里指定 ffdec-cli.exe。")
@@ -6608,7 +6766,7 @@ class App(tk.Tk):
         self.current_job = None
         self.current_anim = None
         self.anim_tree.delete(*self.anim_tree.get_children())
-        self.anim_count_var.set("未加载 SWF")
+        self.anim_count_var.set("未加载文件")
         self.frame_info_var.set("—")
         self.estimate_var.set("预计尺寸：—")
         self.preview_view.set_message("缓存已清空，请重新解包")
@@ -6668,9 +6826,9 @@ class App(tk.Tk):
     def show_help(self) -> None:
         messagebox.showinfo(
             APP_TITLE,
-            "1. 点「添加 SWF」或「添加文件夹」，把 SWF 加入队列。\n"
+            "1. 点「添加 SWF/FLA」或「添加文件夹」，把 SWF/FLA 加入队列。\n"
             "2. 点「批量解包」，等状态变成完成（约 5–30 秒/只）。\n"
-            "3. 双击队列里的 SWF，在中间选择动画。\n"
+            "3. 双击队列里的文件，在中间选择动画（FLA 会直接解析时间轴）。\n"
             "4. 拖动帧滑块选一帧，或点「▶ 播放」连续预览；\n"
             "   动画帧就绪后点「帧总览」可看缩略图网格，单击跳帧。\n"
             "   勾选「仅区段」可只循环/导出起止帧；点「☆ 收藏」收集候选帧。\n"
@@ -6679,7 +6837,7 @@ class App(tk.Tk):
             "   右上角有 −/＋/适应/1:1，Ctrl+加号/减号也可缩放，\n"
             "   放大稍停会自动从 SVG 重新渲染高清预览。\n"
             "6. 队列下方的「批量素材包」可批量导出代表帧和 manifest.json。\n"
-            "7. 需要工程文件时点「导出 FLA」，用 Animate 打开。\n\n"
+            "7. 需要工程文件时点「导出 FLA」，用 Animate 打开；FLA 源无需重复导出。\n\n"
             "默认保留原始画布，输出到资源目录下的「导出/原始画布」，"
             "按宠物自动分文件夹。",
         )
@@ -6688,9 +6846,9 @@ class App(tk.Tk):
         messagebox.showinfo(
             APP_TITLE,
             f"{APP_TITLE} v{APP_VERSION}\n\n"
-            "SWF → FFDec 逐帧 SVG → ImageMagick 高清透明 PNG\n"
+            "SWF / FLA → 逐帧 SVG → ImageMagick 高清透明 PNG\n"
             "用于洛克王国视频封面素材的快速提取。\n\n"
-            "依赖：JPEXS FFDec、ImageMagick、Python 3 / Tkinter",
+            "依赖：JPEXS FFDec（SWF / 二进制 FLA 代理）、ImageMagick、Python 3 / Tkinter",
         )
 
     # -- 日志 / 状态 --------------------------------------------------
