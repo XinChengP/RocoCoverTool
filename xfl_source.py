@@ -649,6 +649,7 @@ class XflDocument:
     def __init__(self, path: Path):
         self.path = Path(path)
         self.zip: zipfile.ZipFile | None = None
+        self.root_dir: Path | None = None
         self.width = 960.0
         self.height = 560.0
         self.frame_rate = 24.0
@@ -658,23 +659,27 @@ class XflDocument:
         self.symbol_by_name: dict[str, XflSymbol] = {}
         self.main_timelines: list[tuple[str, XflTimeline]] = []
 
-        if not self.path.is_file():
+        if self.path.is_dir():
+            if not (self.path / "DOMDocument.xml").is_file():
+                raise XflError("这个文件夹里没有 DOMDocument.xml，不是 XFL 目录。")
+            self.root_dir = self.path
+        elif self.path.is_file():
+            try:
+                with open(self.path, "rb") as handle:
+                    header = handle.read(8)
+            except OSError as exc:
+                raise XflError(f"无法读取文件：{exc}") from exc
+            if header.startswith(bytes.fromhex("d0cf11e0a1b11ae1")):
+                raise XflError(
+                    "这是旧版二进制 FLA（OLE 复合文档）。"
+                    "工具会用 Animate 导出它的实际帧；如果 Animate 不可用，"
+                    "请先用 Animate 另存为未压缩 XFL。"
+                )
+            if not zipfile.is_zipfile(self.path):
+                raise XflError("不是有效的 XFL/ZIP FLA 文件。")
+            self.zip = zipfile.ZipFile(self.path)
+        else:
             raise XflError(f"文件不存在：{self.path}")
-        try:
-            with open(self.path, "rb") as handle:
-                header = handle.read(8)
-        except OSError as exc:
-            raise XflError(f"无法读取文件：{exc}") from exc
-        if header.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
-            raise XflError(
-                "这是旧版二进制 FLA（OLE 复合文档）。\n"
-                "直接解析目前支持 XFL/ZIP 格式的 FLA；请用 Animate 打开后"
-                "「另存为」不压缩的 FLA，或直接使用对应 SWF。"
-            )
-        if not zipfile.is_zipfile(self.path):
-            raise XflError("不是有效的 XFL/ZIP FLA 文件。")
-
-        self.zip = zipfile.ZipFile(self.path)
         try:
             self._parse_document()
         except Exception:
@@ -689,7 +694,22 @@ class XflDocument:
                 pass
             self.zip = None
 
+    def _names(self) -> list[str]:
+        if self.root_dir is not None:
+            return [
+                p.relative_to(self.root_dir).as_posix()
+                for p in self.root_dir.rglob("*") if p.is_file()
+            ]
+        if self.zip is None:
+            raise XflError("FLA 已关闭")
+        return self.zip.namelist()
+
     def _member(self, name: str) -> bytes:
+        if self.root_dir is not None:
+            path = self.root_dir / name
+            if not path.is_file():
+                raise KeyError(name)
+            return path.read_bytes()
         if self.zip is None:
             raise XflError("FLA 已关闭")
         return self.zip.read(name)
@@ -716,7 +736,7 @@ class XflDocument:
                 continue
             href = _attr(item, "href", name)
             zip_name = "LIBRARY/" + href.lstrip("/").replace("\\", "/")
-            names = set(self.zip.namelist()) if self.zip else set()
+            names = set(self._names())
             if zip_name not in names:
                 alt = "LIBRARY/" + name.lstrip("/").replace("\\", "/")
                 if alt in names:
@@ -727,7 +747,7 @@ class XflDocument:
                         zip_name = matches[0]
             width = int(_number(_attr(item, "frameRight"), 0))
             height = int(_number(_attr(item, "frameBottom"), 0))
-            if (width <= 0 or height <= 0) and self.zip is not None and zip_name in names:
+            if (width <= 0 or height <= 0) and zip_name in names:
                 try:
                     w, h = _png_size(self._member(zip_name))
                     width, height = width or w, height or h
@@ -740,7 +760,7 @@ class XflDocument:
 
         # Library symbols.  Some exporters put folders around them, so accept
         # every DOMSymbolItem below LIBRARY/.
-        for name in getattr(self.zip, "namelist")():
+        for name in self._names():
             if not (name.startswith("LIBRARY/") and name.lower().endswith(".xml")):
                 continue
             try:
@@ -976,12 +996,15 @@ def read_fla_meta(path: Path) -> tuple[float, int, int]:
     """Read frame rate and stage size without doing a full parse."""
     p = Path(path)
     try:
-        with open(p, "rb") as handle:
-            header = handle.read(8)
-        if not zipfile.is_zipfile(p):
-            return 24.0, 960, 560
-        with zipfile.ZipFile(p) as zf:
-            root = ET.fromstring(zf.read("DOMDocument.xml"))
+        if p.is_dir():
+            root = ET.fromstring((p / "DOMDocument.xml").read_bytes())
+        else:
+            with open(p, "rb") as handle:
+                header = handle.read(8)
+            if not zipfile.is_zipfile(p):
+                return 24.0, 960, 560
+            with zipfile.ZipFile(p) as zf:
+                root = ET.fromstring(zf.read("DOMDocument.xml"))
         return (
             _number(_attr(root, "frameRate"), 24.0) or 24.0,
             int(_number(_attr(root, "width"), 960.0)),

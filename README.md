@@ -6,7 +6,7 @@
 
 > 添加 SWF / FLA → 批量解析 → 双击加载 → 拖帧预览 → 导出当前帧
 
-不需要硕思闪客和 Animate 也能出图；需要改工程时仍可从 SWF 一键导出 FLA。
+SWF 和 XFL 格式 FLA 不需要硕思闪客/Animate 也能出图；旧版二进制 FLA 会用 Animate 导出你修改后的实际帧。
 
 ---
 
@@ -18,6 +18,7 @@
 - [ImageMagick](https://imagemagick.org/script/download.php) 7，需要 `magick`
 - [FFmpeg](https://ffmpeg.org/download.html)（可选，导出 MOV 时需要；需要带 prores/qtrle 的完整构建）
 - Adobe Photoshop（可选，导出多图层 PSD 时需要，脚本通过 COM 调用）
+- Adobe Animate（可选，仅解析旧版二进制 FLA 时需要；工具会自动检测 `Animate.exe`）
 
 项目不依赖任何 pip 包。启动时会自动检测 FFDec / ImageMagick / FFmpeg；找不到时点「设置」手动指定路径，程序会保存到 `config.json`。本机会优先使用 `W:\dandanplay\ffmpeg\ffmpeg.exe` 这类已有的完整构建。
 
@@ -69,10 +70,12 @@ cd RocoCoverTool
 从 v1.9 起，队列可以直接添加 `.fla`，和 SWF 一样预览、播放、裁切、导出 PNG / MOV / PSD / 分层 SVG。
 
 - **XFL / ZIP 格式 FLA**（本工具「导出 FLA」生成的就是这种，Animate 的“未压缩 FLA”也是）：由内置的 `xfl_source.py` 直接解析时间轴、库元件、形状、渐变、位图、蒙版和模糊滤镜，转成逐帧 SVG 后走原有导出流程，不需要 Animate 或 FFDec。发光/阴影滤镜暂不保留（保留它们会在部分透明合成层上产生色块，追求完全一致时请用对应 SWF 源）。
-- **旧版二进制 FLA**（OLE 复合文档，Flash 5–CS6 / 硕思导出的 `sprite 74.fla` 这类）：工具会从文件名里读出 `sprite N`，自动在 FLA 所在目录及最多 4 层上级目录里找同名 SWF，然后用 FFDec 只导出 `DefineSprite_N` 作为动画源。队列状态会显示 `二进制FLA→2060-`，效果等同于解析该 FLA 对应的原始 sprite。
-- FLA 源同样支持中文动画名、播放、帧总览、收藏、全局搜索、批量素材包、MOV、PSD 和分层 SVG。顶层库元件会写成带 `data-fla-layer` 的 `<g>`，PSD/分层 SVG 会按这些顶层元件拆层。
+- **旧版二进制 FLA**（OLE 复合文档，Flash 5–CS6 / 硕思导出的 `sprite 74.fla` 这类）：工具会调用 Adobe Animate 打开这个 FLA，用 JSFL 导出主时间轴的全部帧为原生分辨率 PNG。**导出的是你 FLA 里修改后的实际内容，不会用旧 SWF 替代。** 需要先保存并关闭 Animate；工具会临时开启 JSFL 自动运行，结束后恢复原设置。
+- 二进制 FLA 的帧是栅格 PNG，因此可以预览、播放、裁切、导出 PNG/MOV/PSD（PSD 为单张整帧图层）；XFL FLA 仍保留矢量，PSD/分层 SVG 可按顶层元件拆层。
+- FLA 源同样支持中文动画名、播放、帧总览、收藏、全局搜索、批量素材包、MOV、PSD 和分层 SVG。XFL 顶层库元件会写成带 `data-fla-layer` 的 `<g>`，PSD/分层 SVG 会按这些顶层元件拆层。
+- 「添加文件夹」也会递归识别 `.xfl` 目录（Animate 的“未压缩 FLA”），可以直接作为矢量 FLA 解析。
 - FLA 是源工程时，「导出 FLA」按钮会提示无需重复导出；需要原工程请直接使用手头的 FLA。
-- 如果二进制 FLA 附近找不到 SWF，会提示失败；把同宠物目录的 SWF 放进队列，或先用 Animate 把 FLA 另存为“未压缩 FLA”。
+- 如果未检测到 Animate，请在「设置 → Animate（二进制 FLA）」里指定 `Animate.exe`；如果 Animate 正在运行，请先保存并关闭，避免误关未保存文档。
 
 ## 裁剪方式
 
