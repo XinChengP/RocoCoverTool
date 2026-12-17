@@ -57,7 +57,7 @@ from xfl_source import export_fla_to_svg, read_fla_meta
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "1.9.1"
+APP_VERSION = "1.9.2"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 PRESETS_PATH = BASE_DIR / "presets.json"
@@ -1152,6 +1152,7 @@ class Toolchain:
     def __init__(self, cfg: Config):
         self.ffdec = cfg.get("ffdec", "") or ""
         self.magick = cfg.get("magick", "") or ""
+        Toolchain._static_magick = self.magick
         self.ffmpeg = cfg.get("ffmpeg", "") or ""
         self.current_proc: subprocess.Popen | None = None
         self._proc_lock = threading.Lock()
@@ -1533,7 +1534,67 @@ class Toolchain:
             pass
         return 1, 1
 
+    @staticmethod
+    def _svg_image_source(svg: Path) -> Path | None:
+        """Return the embedded PNG for a one-image SVG wrapper, if any."""
+        try:
+            text = Path(svg).read_text(encoding="utf-8", errors="ignore")
+            match = re.search(r'xlink:href="([^"]+\.png)"', text, re.I)
+            if not match:
+                return None
+            href = unquote(match.group(1))
+            if href.startswith("file:"):
+                candidate = Path(href[5:].lstrip("/"))
+            else:
+                candidate = Path(svg).parent / href
+            candidate = candidate.resolve()
+            if not candidate.is_file():
+                return None
+            return candidate
+        except Exception:
+            return None
+
+    @staticmethod
+    def _raster_resize(src: Path, dst: Path, max_px: int) -> bool:
+        if not src.is_file() or max_px <= 0:
+            return False
+        try:
+            code, out, err = Toolchain._static_run_capture([
+                Toolchain._static_magick, "identify", "-format", "%w %h",
+                str(src),
+            ])
+            nums = re.findall(r"\d+", out or "")
+            if code != 0 or len(nums) < 2:
+                return False
+            w, h = int(nums[0]), int(nums[1])
+            scale = min(1.0, max_px / max(w, h))
+            if scale >= 0.999:
+                shutil.copy2(src, dst)
+                return True
+            nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+            code, _out, _err = Toolchain._static_run_capture([
+                Toolchain._static_magick, str(src), "-filter", "Lanczos",
+                "-resize", f"{nw}x{nh}!", "-depth", "8", str(dst),
+            ])
+            return code == 0 and dst.is_file()
+        except Exception:
+            return False
+
+    @staticmethod
+    def _static_run_capture(cmd: list[str]) -> tuple[int, str, str]:
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=600, creationflags=CREATE_NO_WINDOW,
+            )
+            return proc.returncode, proc.stdout or "", proc.stderr or ""
+        except Exception as exc:
+            return -1, "", str(exc)
+
     def native_size(self, svg: Path, trim: bool = True) -> tuple[int, int]:
+        raster = self._svg_image_source(Path(svg))
+        if raster is not None:
+            return _png_dimensions(raster)
         if not self.magick_ok:
             return (1, 1)
         cmd = [self.magick, "-background", "none", str(svg)]
@@ -1549,6 +1610,11 @@ class Toolchain:
 
     def native_bbox(self, svg: Path) -> tuple[float, float, float, float] | None:
         """96dpi 下画面内容的包围盒（x,y,w,h），包含滤镜范围。"""
+        raster = self._svg_image_source(Path(svg))
+        if raster is not None:
+            w, h = _png_dimensions(raster)
+            if w > 1 and h > 1:
+                return 0.0, 0.0, float(w), float(h)
         if not self.magick_ok:
             return None
         code, out, err = self.run_capture([
@@ -1577,6 +1643,12 @@ class Toolchain:
         out_png = Path(out_png)
         out_png.parent.mkdir(parents=True, exist_ok=True)
         target = max(MIN_TARGET, min(MAX_TARGET, int(target)))
+        raster = self._svg_image_source(Path(svg))
+        if raster is not None:
+            if self._raster_resize(raster, out_png, target):
+                return True, "OK"
+            return False, "栅格帧缩放失败"
+
         density = 96.0 * target / max(w, h)
 
         try:
@@ -1623,6 +1695,9 @@ class Toolchain:
                 pass
 
     def render_preview(self, svg: Path, out_png: Path, max_px: int = 480) -> tuple[bool, str]:
+        raster = self._svg_image_source(Path(svg))
+        if raster is not None and self._raster_resize(raster, Path(out_png), max_px):
+            return True, "OK"
         if not self.magick_ok:
             return False, "未配置 ImageMagick（magick.exe）"
         box = self.native_bbox(svg)
@@ -1651,6 +1726,13 @@ class Toolchain:
 
     def trim_bbox(self, svg: Path, work_px: int = 200) -> tuple[int, int, int, int] | None:
         """在低分辨率下取得画面内容包围盒（返回 宽,高,x,y，单位是渲染像素）。"""
+        raster = self._svg_image_source(Path(svg))
+        if raster is not None:
+            w, h = _png_dimensions(raster)
+            if w > 1 and h > 1:
+                scale = min(1.0, work_px / max(w, h))
+                return (max(1, int(round(w * scale))),
+                        max(1, int(round(h * scale))), 0, 0)
         if not self.magick_ok:
             return None
         cmd = [
@@ -2349,6 +2431,11 @@ def export_binary_fla_frames(fla: Path, svg_dir: Path, animate_exe: str,
             f'var log = "{uri(log_path)}";',
             'FLfile.write(log, "start");',
             "function note(s) { FLfile.write(log, s + String.fromCharCode(10), true); }",
+            "var progress = function() {",
+            "  var d = fl.getDocumentDOM();",
+            "  if (d) note(\"progress frame \" + (d.currentTimeline + 1) + \"/\" + d.timelines.length);",
+            "};",
+            "fl.addEventListener(\"frameChange\", progress);",
             "try {",
             f'  var doc = fl.openDocument("{uri(input_fla)}");',
             '  note("opened " + doc.name + " fps=" + doc.frameRate);',
@@ -2357,6 +2444,7 @@ def export_binary_fla_frames(fla: Path, svg_dir: Path, animate_exe: str,
             "} catch (e) {",
             '  note("ERR " + e);',
             "}",
+            'fl.removeEventListener("frameChange", progress);',
             "fl.quit();",
             "",
         ])
@@ -2375,6 +2463,8 @@ def export_binary_fla_frames(fla: Path, svg_dir: Path, animate_exe: str,
             except OSError:
                 log_text = ""
             for line in log_text.splitlines():
+                if line.startswith("progress ") and on_state:
+                    on_state(line[9:])
                 if line.startswith("export ") or line.startswith("ERR "):
                     result_line = line
                     break
@@ -3327,6 +3417,37 @@ class PlaybackWorker(threading.Thread):
             out_dir.mkdir(parents=True, exist_ok=True)
             stripped_dir = self.cache_root / "preview" / "stripped"
 
+            raster_sources = [self.tool._svg_image_source(f) for f in self.anim.frames]
+            raster_mode = bool(raster_sources) and all(p is not None for p in raster_sources)
+            if raster_mode:
+                canvas_w, canvas_h = _png_dimensions(raster_sources[0])
+                if canvas_w < 2 or canvas_h < 2:
+                    canvas_w, canvas_h = 960, 560
+                bx, by, bw, bh = 0, 0, canvas_w, canvas_h
+                self.app.post(("playback_progress", self.anim, n, n * 2))
+                scale = self.long_edge / max(bw, bh)
+                out_w = max(1, int(round(bw * scale)))
+                out_h = max(1, int(round(bh * scale)))
+                for index, src in enumerate(raster_sources):
+                    if self.stop_event.is_set():
+                        return
+                    ok = self.tool._raster_resize(src, paths[index], self.long_edge)
+                    if not ok:
+                        raster_mode = False
+                        break
+                    if index % 8 == 0 or index == n - 1:
+                        self.app.post(("playback_progress", self.anim, n + index + 1, n * 2))
+                if raster_mode:
+                    meta_path.write_text(json.dumps({
+                        "count": n,
+                        "long_edge": self.long_edge,
+                        "crop": [bx, by, bw, bh],
+                        "mode": "raster",
+                        "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    }, ensure_ascii=False, indent=2), encoding="utf-8")
+                    self.app.post(("playback_ready", self.anim, [str(p) for p in paths]))
+                    return
+
             total_steps = n * 2
             stripped: list[Path] = []
             for index, frame in enumerate(self.anim.frames):
@@ -3916,6 +4037,7 @@ class App(tk.Tk):
         self.frame_var = tk.IntVar(value=1)
         self.frame_scale_var = tk.DoubleVar(value=1)
         self.status_var = tk.StringVar(value="就绪")
+        self.auto_hd_var = tk.BooleanVar(value=False)
 
         self.preview_token = 0
         self.preview_exact_seq = -1
@@ -4466,6 +4588,9 @@ class App(tk.Tk):
         ttk.Checkbutton(
             tools, text="保持缩放", variable=self.keep_zoom_play_var,
         ).pack(side="right")
+        ttk.Checkbutton(
+            tools, text="自动高清", variable=self.auto_hd_var,
+        ).pack(side="right", padx=(4, 0))
 
         export_box = ttk.LabelFrame(frame, text="导出设置", padding=(6, 2))
         export_box.grid(row=4, column=0, sticky="ew", pady=(4, 0))
@@ -5039,6 +5164,16 @@ class App(tk.Tk):
         if self.current_anim is None or not self.current_anim.frames:
             return
         svg = self.current_anim.frames[self.current_frame_index]
+        fast_src = None
+        if self.play_frames and self.play_requested:
+            try:
+                if self.current_frame_index < len(self.play_frames):
+                    fast_src = self.play_frames[self.current_frame_index]
+            except Exception:
+                fast_src = None
+        if fast_src is not None and self._show_fast_frame(fast_src):
+            self.status_var.set("就绪（播放缓存）")
+            return
         if self.onion_var.get():
             self.onion_token += 1
             self.onion_photo = None
@@ -5046,6 +5181,17 @@ class App(tk.Tk):
         token = f"{self.preview_token}:fast"
         self.preview_manager.request(svg, token, 460, use_filters=False)
         self.status_var.set("预览渲染中…")
+
+    def _show_fast_frame(self, photo) -> bool:
+        try:
+            self.preview_photo = photo
+            self.preview_uses_playback = True
+            self.preview_view.set_photo(photo, fast=True)
+            self._update_frame_info()
+            self._update_estimate()
+            return True
+        except Exception:
+            return False
 
     def _cancel_hd_preview(self) -> None:
         if self.hd_after is not None:
@@ -5058,7 +5204,7 @@ class App(tk.Tk):
         self.hd_key = None
 
     def _schedule_hd_preview(self) -> None:
-        if self.playing:
+        if self.playing or not self.auto_hd_var.get():
             return
         if self.hd_after is not None:
             try:
@@ -5473,7 +5619,7 @@ class App(tk.Tk):
                 self.onion_token += 1
                 self.onion_photo = None
                 self.preview_view.set_onion(None)
-                self.schedule_preview(20)
+                self.schedule_preview(45)
 
     def _reset_playback(self) -> None:
         self.pause_playback(update_preview=False)

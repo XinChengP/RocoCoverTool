@@ -31,7 +31,7 @@ git clone https://github.com/XinChengP/RocoCoverTool.git
 cd RocoCoverTool
 ```
 
-也可以直接下载仓库里的 `RocoCoverTool.py`、`xfl_source.py`、`启动.bat`、`调试启动.bat` 放到同一个文件夹。
+也可以直接下载 v1.9.2 Release 里的 `RocoCoverTool-v1.9.2.zip`（含 `RocoCoverTool.py`、`xfl_source.py`、`启动.bat`、`调试启动.bat`、README 和 LICENSE）。
 
 ## 关于本地 FFDec 便携版
 
@@ -67,7 +67,7 @@ cd RocoCoverTool
 
 ## 直接解析 FLA
 
-从 v1.9 起，队列可以直接添加 `.fla`，和 SWF 一样预览、播放、裁切、导出 PNG / MOV / PSD / 分层 SVG。
+从 v1.9 起，队列可以直接添加 `.fla`，和 SWF 一样预览、播放、裁切、导出 PNG / MOV / PSD / 分层 SVG。v1.9.2 起默认关闭耗时的自动高清重渲染，并让二进制 FLA 的 PNG 帧走快速通道，拖帧/播放更顺滑。
 
 - **XFL / ZIP 格式 FLA**（本工具「导出 FLA」生成的就是这种，Animate 的“未压缩 FLA”也是）：由内置的 `xfl_source.py` 直接解析时间轴、库元件、形状、渐变、位图、蒙版和模糊滤镜，转成逐帧 SVG 后走原有导出流程，不需要 Animate 或 FFDec。发光/阴影滤镜暂不保留（保留它们会在部分透明合成层上产生色块，追求完全一致时请用对应 SWF 源）。
 - **旧版二进制 FLA**（OLE 复合文档，Flash 5–CS6 / 硕思导出的 `sprite 74.fla` 这类）：工具会调用 Adobe Animate 打开这个 FLA，用 JSFL 导出主时间轴的全部帧为原生分辨率 PNG。**导出的是你 FLA 里修改后的实际内容，不会用旧 SWF 替代。** 需要先保存并关闭 Animate；工具会临时开启 JSFL 自动运行，结束后恢复原设置。
@@ -76,6 +76,13 @@ cd RocoCoverTool
 - 「添加文件夹」也会递归识别 `.xfl` 目录（Animate 的“未压缩 FLA”），可以直接作为矢量 FLA 解析。
 - FLA 是源工程时，「导出 FLA」按钮会提示无需重复导出；需要原工程请直接使用手头的 FLA。
 - 如果未检测到 Animate，请在「设置 → Animate（二进制 FLA）」里指定 `Animate.exe`；如果 Animate 正在运行，请先保存并关闭，避免误关未保存文档。
+
+### 流畅度设置
+
+- 预览工具栏默认关闭 **「自动高清」**：拖帧时只显示快速缓存帧，不再停一下就从 SVG 重渲染 3200px 高清图，手感明显更顺；
+- 需要看清细节时手动点 **「精确预览（慢）」**，或勾选 **「自动高清」** 恢复旧行为；
+- 二进制 FLA / 栅格 PNG 帧直接走 ImageMagick resize 快速通道，不再把 PNG 包成 SVG 再重新解析；
+- 播放帧命中最新的播放缓存时，切帧会直接复用缓存图，不再重复调用 ImageMagick。
 
 ## 裁剪方式
 
