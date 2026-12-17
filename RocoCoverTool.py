@@ -57,7 +57,7 @@ from xfl_source import export_fla_to_svg, read_fla_meta
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "1.9.3"
+APP_VERSION = "1.9.5"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 PRESETS_PATH = BASE_DIR / "presets.json"
@@ -2366,12 +2366,31 @@ def animate_pref_file() -> Path | None:
 
 def animate_running() -> bool:
     try:
-        proc = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq Animate.exe"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=10, creationflags=CREATE_NO_WINDOW,
+        cmd = (
+            "Get-CimInstance Win32_Process -Filter "
+            "\"Name='Animate.exe'\" | ForEach-Object { "
+            "$_.ProcessId.ToString() + '|' + $_.CommandLine }"
         )
-        return "animate.exe" in (proc.stdout or "").lower()
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", cmd],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=15, creationflags=CREATE_NO_WINDOW,
+        )
+        lines = [x.strip() for x in (proc.stdout or "").splitlines() if x.strip()]
+        for line in lines:
+            # Our own leftovers are launched with an auto-run JSFL command
+            # from roco_fla_tmp and have no user document open.
+            if "roco_fla_tmp" in line and "run.jsfl" in line:
+                pid = line.split("|", 1)[0]
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-Command",
+                     f"Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue"],
+                    capture_output=True, text=True, timeout=15,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                time.sleep(0.3)
+                continue
+        return any("roco_fla_tmp" not in line for line in lines)
     except Exception:
         # If the process check fails, assume Animate may be running; never
         # risk closing the user's unsaved documents.
@@ -2394,7 +2413,9 @@ def export_binary_fla_frames(fla: Path, svg_dir: Path, animate_exe: str,
     if animate_running():
         return False, (
             "Adobe Animate 正在运行。为避免误关未保存的文档，"
-            "请先保存并关闭 Animate，再解析这个二进制 FLA。"
+            "请先保存并关闭 Animate，再解析这个二进制 FLA。\n"
+            "如果这是工具上次导出留下的后台 Animate（标题为 Adobe Animate 2024、"
+            "没有文档），可以在任务管理器结束它，或点「工具 → 结束后台 Animate」。"
         ), 0.0
     pref = animate_pref_file()
     if pref is None:
@@ -2417,8 +2438,8 @@ def export_binary_fla_frames(fla: Path, svg_dir: Path, animate_exe: str,
     proc = None
     try:
         text = re.sub(
-            r"(<key>DontPromptForJSFLOpen</key>\s*<)(true|false)(/>)",
-            r"\g<1>true\g<3>", text, count=1,
+            r"(<key>DontPromptForJSFLOpen</key>\s*)(<\s*(?:true|false)\s*/>)",
+            r"\g<1><true/>", text, count=1,
         )
         pref.write_text(text, encoding="utf-8")
 
@@ -2431,11 +2452,6 @@ def export_binary_fla_frames(fla: Path, svg_dir: Path, animate_exe: str,
             f'var log = "{uri(log_path)}";',
             'FLfile.write(log, "start");',
             "function note(s) { FLfile.write(log, s + String.fromCharCode(10), true); }",
-            "var progress = function() {",
-            "  var d = fl.getDocumentDOM();",
-            "  if (d) note(\"progress frame \" + (d.currentTimeline + 1) + \"/\" + d.timelines.length);",
-            "};",
-            "fl.addEventListener(\"frameChange\", progress);",
             "try {",
             f'  var doc = fl.openDocument("{uri(input_fla)}");',
             '  note("opened " + doc.name + " fps=" + doc.frameRate);',
@@ -2444,7 +2460,6 @@ def export_binary_fla_frames(fla: Path, svg_dir: Path, animate_exe: str,
             "} catch (e) {",
             '  note("ERR " + e);',
             "}",
-            'fl.removeEventListener("frameChange", progress);',
             "fl.quit();",
             "",
         ])
@@ -2463,8 +2478,6 @@ def export_binary_fla_frames(fla: Path, svg_dir: Path, animate_exe: str,
             except OSError:
                 log_text = ""
             for line in log_text.splitlines():
-                if line.startswith("progress ") and on_state:
-                    on_state(line[9:])
                 if line.startswith("export ") or line.startswith("ERR "):
                     result_line = line
                     break
@@ -3705,19 +3718,25 @@ class PreviewView(tk.Canvas):
 
     def set_photo_fast(self, photo: tk.PhotoImage,
                        source_path: Path | None = None) -> None:
-        """播放时直接换 canvas 图片，跳过视口副本/棋盘格重算。"""
+        """播放时直接显示当前帧；缩放/平移状态沿用上次结果。"""
         self.photo = photo
         self.photo_path = Path(source_path) if source_path else None
         self.native_w = photo.width()
         self.native_h = photo.height()
-        self._display_scale = 1.0
-        self._display_photo = None
-        self._display_cache.clear()
         self.itemconfigure(self._text_item, state="hidden")
-        self.itemconfigure(
-            self._image_item, image=photo, state="normal"
-        )
-        self.coords(self._image_item, 0, 0)
+        if (abs(self.zoom - 1.0) < 0.01
+                and abs(self.pan_x) < 0.5 and abs(self.pan_y) < 0.5):
+            width = max(1, self.winfo_width())
+            height = max(1, self.winfo_height())
+            fit = max(0.0001, self._fit_scale())
+            iw = max(1, int(round(photo.width() * fit)))
+            ih = max(1, int(round(photo.height() * fit)))
+            self.itemconfigure(self._image_item, image=photo, state="normal")
+            self.coords(self._image_item, (width - iw) / 2, (height - ih) / 2)
+            self._display_scale = fit
+            self._display_photo = None
+        else:
+            self.set_photo(photo, source_path=source_path, fast=True)
         self.tag_raise(self._image_item)
 
     def set_onion(self, photo: tk.PhotoImage | None,
@@ -3889,6 +3908,8 @@ class PreviewView(tk.Canvas):
             return None, 0, 0, actual_scale
         out_w = max(1, int(round(cw * p / q)))
         out_h = max(1, int(round(ch * p / q)))
+        dx = ox + (sx1 / fx) * actual_scale
+        dy = oy + (sy1 / fy) * actual_scale
         cache_key = (
             id(photo), sx1, sy1, sx2, sy2, p, q, out_w, out_h
         )
@@ -3908,8 +3929,6 @@ class PreviewView(tk.Canvas):
         if len(self._display_cache) > 8:
             self._display_cache.clear()
         self._display_cache[cache_key] = dest
-        dx = ox + (sx1 / fx) * actual_scale
-        dy = oy + (sy1 / fy) * actual_scale
         return dest, dx, dy, actual_scale
 
     def display_target_size(self) -> tuple[int, int]:
