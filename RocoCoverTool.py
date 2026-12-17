@@ -57,7 +57,7 @@ from xfl_source import export_fla_to_svg, read_fla_meta
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "1.9.2"
+APP_VERSION = "1.9.3"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 PRESETS_PATH = BASE_DIR / "presets.json"
@@ -3603,6 +3603,8 @@ class PreviewView(tk.Canvas):
         self._checker_key = None
         self._drag_start = None
         self._pointer = None
+        self._display_cache: dict[tuple[int, int, int, int, int, int, int, int], tk.PhotoImage] = {}
+        self._last_viewport_key: tuple[int, ...] | None = None
         self._image_item = self.create_image(
             0, 0, anchor="nw", state="hidden"
         )
@@ -3639,6 +3641,8 @@ class PreviewView(tk.Canvas):
         self._display_scale = 0.0
         self._display_photo = None
         self._display_onion = None
+        self._display_cache.clear()
+        self._last_viewport_key = None
         self.itemconfigure(self._image_item, image="", state="hidden")
         self.itemconfigure(self._onion_item, image="", state="hidden")
         self.itemconfigure(
@@ -3654,6 +3658,13 @@ class PreviewView(tk.Canvas):
                   keep_native: bool = False) -> None:
         old_photo = self.photo
         old_display = self._display_photo
+        fast_changed = (
+            fast and old_photo is not None
+            and old_photo.width() == photo.width()
+            and old_photo.height() == photo.height()
+            and abs(self.zoom - 1.0) < 0.01
+            and abs(self.pan_x) < 0.5 and abs(self.pan_y) < 0.5
+        )
         old_size = (
             (old_photo.width(), old_photo.height())
             if old_photo is not None else None
@@ -3669,7 +3680,17 @@ class PreviewView(tk.Canvas):
             self.pan_x = 0.0
             self.pan_y = 0.0
         self.itemconfigure(self._text_item, text="", state="hidden")
-        self._redraw()
+        if fast_changed:
+            self.itemconfigure(
+                self._image_item, image=photo, state="normal"
+            )
+            self.coords(self._image_item, 0, 0)
+            self.tag_raise(self._image_item)
+            self._display_scale = 1.0
+            self._display_photo = None
+            self._display_cache.clear()
+        else:
+            self._redraw()
         if reset or old_size != new_size:
             self._notify_zoom()
         del old_photo, old_display
@@ -3681,6 +3702,23 @@ class PreviewView(tk.Canvas):
             photo, reset=False, source_path=source_path,
             fast=False, keep_native=True,
         )
+
+    def set_photo_fast(self, photo: tk.PhotoImage,
+                       source_path: Path | None = None) -> None:
+        """播放时直接换 canvas 图片，跳过视口副本/棋盘格重算。"""
+        self.photo = photo
+        self.photo_path = Path(source_path) if source_path else None
+        self.native_w = photo.width()
+        self.native_h = photo.height()
+        self._display_scale = 1.0
+        self._display_photo = None
+        self._display_cache.clear()
+        self.itemconfigure(self._text_item, state="hidden")
+        self.itemconfigure(
+            self._image_item, image=photo, state="normal"
+        )
+        self.coords(self._image_item, 0, 0)
+        self.tag_raise(self._image_item)
 
     def set_onion(self, photo: tk.PhotoImage | None,
                   source_path: Path | None = None,
@@ -3851,6 +3889,12 @@ class PreviewView(tk.Canvas):
             return None, 0, 0, actual_scale
         out_w = max(1, int(round(cw * p / q)))
         out_h = max(1, int(round(ch * p / q)))
+        cache_key = (
+            id(photo), sx1, sy1, sx2, sy2, p, q, out_w, out_h
+        )
+        dest = self._display_cache.get(cache_key)
+        if dest is not None:
+            return dest, dx, dy, actual_scale
         dest = tk.PhotoImage(width=out_w, height=out_h)
         try:
             self.tk.call(
@@ -3861,6 +3905,9 @@ class PreviewView(tk.Canvas):
             )
         except tk.TclError:
             return None, 0, 0, actual_scale
+        if len(self._display_cache) > 8:
+            self._display_cache.clear()
+        self._display_cache[cache_key] = dest
         dx = ox + (sx1 / fx) * actual_scale
         dy = oy + (sy1 / fy) * actual_scale
         return dest, dx, dy, actual_scale
@@ -5513,10 +5560,12 @@ class App(tk.Tk):
             )
         self.preview_photo = image
         self.preview_uses_playback = True
-        self.preview_view.set_photo(
-            image, source_path=source, fast=self.playing
-        )
-        if not self.playing:
+        if self.playing:
+            self.preview_view.set_photo_fast(image, source_path=source)
+        else:
+            self.preview_view.set_photo(
+                image, source_path=source, fast=False
+            )
             self._schedule_hd_preview()
 
     def toggle_play(self) -> None:
