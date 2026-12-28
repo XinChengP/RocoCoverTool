@@ -54,10 +54,11 @@ from tkinter.scrolledtext import ScrolledText
 from urllib.parse import quote, unquote
 
 from xfl_source import export_fla_to_svg, read_fla_meta
+from map_exporter import MapExporter, MapExportOptions, MapExportError
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "0.1.3"
+APP_VERSION = "0.2.0"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 PRESETS_PATH = BASE_DIR / "presets.json"
@@ -4346,6 +4347,10 @@ class App(tk.Tk):
             command=self.export_layered_vector,
             accelerator="Ctrl+Shift+L",
         )
+        file_menu.add_command(
+            label="导出地图循环视频（MOV）…",
+            command=self.export_map,
+        )
         file_menu.add_command(label="收藏夹…", command=self.show_favorites)
         file_menu.add_separator()
         file_menu.add_command(label="退出", command=self.on_close)
@@ -4466,6 +4471,10 @@ class App(tk.Tk):
             buttons, text="批量素材包", command=self.asset_pack
         )
         self.btn_asset_pack.grid(row=1, column=1, sticky="ew", padx=(3, 0), pady=(3, 0))
+        self.btn_map = ttk.Button(
+            buttons, text="导出地图循环视频…", command=self.export_map
+        )
+        self.btn_map.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(3, 0))
 
         self.queue_progress = ttk.Progressbar(frame, mode="determinate", maximum=1, value=0)
         self.queue_progress.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
@@ -7093,6 +7102,90 @@ class App(tk.Tk):
         )
         self.worker.start()
 
+    def export_map(self) -> None:
+        if self.busy:
+            return
+        if not self.tool.ffdec_ok or not self.tool.magick_ok:
+            messagebox.showerror(
+                APP_TITLE,
+                "地图导出需要 FFDec 和 ImageMagick。\n请先在「设置」里指定。",
+            )
+            self.open_settings()
+            return
+        if not self.tool.ffmpeg_ok:
+            messagebox.showerror(
+                APP_TITLE,
+                "未找到 ffmpeg，无法导出地图 MOV。\n"
+                "请安装 ffmpeg，或在「设置」里指定 ffmpeg.exe。",
+            )
+            self.open_settings()
+            return
+        if self.playing:
+            self.pause_playback(update_preview=False)
+
+        default_swf = None
+        if self.current_job is not None and not is_fla_path(self.current_job.path):
+            default_swf = self.current_job.path
+        if default_swf is not None:
+            if self.source_mode_var.get():
+                default_out = default_swf.parent / self._source_subdir()
+            else:
+                default_out = (
+                    Path(self.out_dir_var.get() or EXPORT_DIR)
+                    / self._pet_folder_name(self.current_job)
+                )
+        else:
+            default_out = Path(self.out_dir_var.get() or EXPORT_DIR)
+        initial_dir = str(self.cfg.get("last_dir") or Path.home())
+
+        dialog = MapExportDialog(
+            self, default_swf=default_swf, default_out_dir=default_out,
+            initial_dir=initial_dir,
+        )
+        self.wait_window(dialog)
+        result = dialog.result
+        if not result:
+            return
+
+        swf = Path(result["swf"])
+        out_dir = Path(result["out_dir"])
+        if result.get("filename"):
+            out_path = out_dir / result["filename"]
+            if out_path.suffix.lower() != ".mov":
+                out_path = out_path.with_suffix(".mov")
+            if out_path.exists() and not messagebox.askyesno(
+                APP_TITLE, f"{out_path.name} 已存在，覆盖吗？"
+            ):
+                return
+        if not self._confirm_disk_space(out_dir, 1500, "导出地图 MOV"):
+            return
+
+        self.stop_event = threading.Event()
+        self.set_busy(True)
+        self.export_progress.configure(mode="determinate", maximum=100, value=0)
+        self.log(
+            f"开始地图导出：{swf.name} · 长边 {result['target']}px · "
+            f"{result['duration']:g} 秒 · {out_dir}"
+        )
+        options = MapExportOptions(
+            swf=swf,
+            out_dir=out_dir,
+            filename=result.get("filename", ""),
+            target_long_edge=int(result["target"]),
+            duration=float(result["duration"]),
+            fps=result.get("fps"),
+            codec=result.get("codec", "h264"),
+            on_log=lambda message: self.post(("log", message)),
+            on_progress=lambda fraction, text: self.post(
+                ("map_progress", fraction, text)
+            ),
+            stop_event=self.stop_event,
+        )
+        self.worker = MapExportWorker(
+            self, self.tool, options, Path(self.cfg.get("cache_dir")),
+        )
+        self.worker.start()
+
     def export_fla(self) -> None:
         if self.busy:
             return
@@ -7155,7 +7248,7 @@ class App(tk.Tk):
                        self.btn_clear, self.btn_export, self.btn_export_all,
                        self.btn_export_selected, self.btn_mov, self.btn_psd,
                        self.btn_fla, self.btn_fav_add, self.btn_favorites,
-                       self.btn_asset_pack):
+                       self.btn_asset_pack, self.btn_map):
             try:
                 widget.configure(state=state)
             except Exception:
@@ -7188,6 +7281,7 @@ class App(tk.Tk):
         folder = filedialog.askdirectory(title="选择自定义导出目录", initialdir=self.out_dir_var.get())
         if folder:
             self.out_dir_var.set(folder)
+            self._out_user_edited = True
             self.cfg.set("output_dir", folder)
             self.cfg.save()
             self._update_output_hint()
@@ -7463,6 +7557,36 @@ class App(tk.Tk):
             else:
                 self.status_var.set("PSD 导出失败")
                 self.log(f"PSD 导出失败：{msg}")
+        elif kind == "map_progress":
+            _, fraction, text = event
+            try:
+                self.export_progress.configure(
+                    mode="determinate", maximum=100, value=int(fraction * 100)
+                )
+            except Exception:
+                pass
+            self.status_var.set(text)
+        elif kind == "map_done":
+            _, ok, out_path, msg = event
+            self.set_busy(False)
+            try:
+                self.export_progress.configure(mode="determinate", maximum=100, value=0)
+            except Exception:
+                pass
+            if ok:
+                self.status_var.set("地图视频导出完成")
+                self.log(f"地图视频已导出：{msg}")
+                if messagebox.askyesno(
+                    APP_TITLE, "地图循环 MOV 已导出，打开输出目录吗？"
+                ):
+                    self._open_path(Path(out_path).parent)
+            elif msg == "已取消":
+                self.status_var.set("地图导出已取消")
+                self.log("地图导出已取消")
+            else:
+                self.status_var.set("地图导出失败")
+                self.log(f"地图导出失败：{msg}")
+                messagebox.showerror(APP_TITLE, f"地图导出失败：{msg}")
         elif kind == "movie_done":
             _, ok, out_path, msg = event
             self.set_busy(False)
@@ -8561,6 +8685,270 @@ class MovDialog(tk.Toplevel):
             "codec": codec,
             "use_filters": bool(self.filters_var.get()),
             "bits_per_mb": dict(self.QUALITIES).get(self.quality_var.get(), 3000),
+        }
+        self.destroy()
+
+
+class MapExportWorker(threading.Thread):
+    """后台执行地图 SWF → 循环 MOV 导出。"""
+
+    def __init__(self, app, tool: Toolchain, options: MapExportOptions,
+                 cache_root: Path):
+        super().__init__(daemon=True)
+        self.app = app
+        self.tool = tool
+        self.options = options
+        self.cache_root = Path(cache_root)
+
+    def run(self) -> None:
+        try:
+            exporter = MapExporter(self.tool, self.cache_root)
+            out_path = exporter.export(self.options)
+            detail = str(out_path)
+            self.app.post(("map_done", True, out_path, detail))
+        except MapExportError as exc:
+            message = str(exc)
+            self.app.post((
+                "map_done", False, None, message,
+            ))
+        except Exception as exc:
+            self.app.post(("map_done", False, None, str(exc)))
+
+
+class MapExportDialog(tk.Toplevel):
+    """地图循环 MOV 导出参数窗口。"""
+
+    RESOLUTIONS = (
+        ("4096（4K）", 4096),
+        ("3840（4K UHD）", 3840),
+        ("2560（2K）", 2560),
+        ("1920（1080p）", 1920),
+        ("自定义", None),
+    )
+    CODECS = (
+        ("H.264（推荐，体积小）", "h264"),
+        ("ProRes 422 HQ（高码率，适合剪辑）", "prores"),
+    )
+
+    def __init__(self, app, default_swf: Path | None = None,
+                 default_out_dir: Path | None = None,
+                 initial_dir: str | None = None):
+        super().__init__(app)
+        self.app = app
+        self.initial_dir = initial_dir or str(Path.home())
+        self._auto_out_dir = str(default_out_dir) if default_out_dir else ""
+        self._out_user_edited = False
+        self.result: dict | None = None
+        self.title("导出地图循环视频")
+        self.resizable(False, False)
+        self.transient(app)
+        self.grab_set()
+
+        self.swf_var = tk.StringVar(value=str(default_swf) if default_swf else "")
+        self.out_dir_var = tk.StringVar(
+            value=str(default_out_dir) if default_out_dir else ""
+        )
+        self.filename_var = tk.StringVar(value="")
+        default_target = 4096
+        try:
+            configured = int(app.cfg.get("target_size", 4096))
+            if 256 <= configured <= 8192:
+                default_target = configured
+        except Exception:
+            pass
+        labels = [text for text, _ in self.RESOLUTIONS]
+        matched = None
+        for text, value in self.RESOLUTIONS:
+            if value == default_target:
+                matched = text
+                break
+        self.size_var = tk.StringVar(value=matched or "自定义")
+        self.custom_size_var = tk.StringVar(value=str(default_target))
+        self.fps_var = tk.StringVar(value="")
+        self.duration_var = tk.StringVar(value="10")
+        self.codec_var = tk.StringVar(value=self.CODECS[0][0])
+        self.hint_var = tk.StringVar(value="")
+
+        body = ttk.Frame(self, padding=12)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+
+        ttk.Label(body, text="地图 SWF：").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(body, textvariable=self.swf_var, width=52).grid(
+            row=0, column=1, sticky="ew", padx=(4, 4)
+        )
+        ttk.Button(body, text="选择…", command=self._browse_swf).grid(
+            row=0, column=2, sticky="w"
+        )
+
+        ttk.Label(body, text="输出目录：").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(body, textvariable=self.out_dir_var, width=52).grid(
+            row=1, column=1, sticky="ew", padx=(4, 4)
+        )
+        ttk.Button(body, text="选择…", command=self._browse_out).grid(
+            row=1, column=2, sticky="w"
+        )
+
+        ttk.Label(body, text="文件名：").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Entry(body, textvariable=self.filename_var, width=52).grid(
+            row=2, column=1, columnspan=2, sticky="ew", padx=(4, 0)
+        )
+        ttk.Label(
+            body, text="留空自动命名：场景名_4K_loop.mov",
+            foreground="#666",
+        ).grid(row=3, column=1, columnspan=2, sticky="w", padx=(4, 0))
+
+        ttk.Label(body, text="分辨率：").grid(row=4, column=0, sticky="w", pady=4)
+        size_box = ttk.Frame(body)
+        size_box.grid(row=4, column=1, columnspan=2, sticky="w", padx=(4, 0))
+        self.size_combo = ttk.Combobox(
+            size_box, textvariable=self.size_var, width=18, state="readonly",
+            values=labels,
+        )
+        self.size_combo.pack(side="left")
+        self.size_combo.bind("<<ComboboxSelected>>", self._on_size_change)
+        self.custom_spin = ttk.Spinbox(
+            size_box, from_=256, to=8192, increment=128, width=8,
+            textvariable=self.custom_size_var,
+        )
+        self.custom_spin.pack(side="left", padx=(8, 0))
+        ttk.Label(size_box, text="px（长边）", foreground="#666").pack(
+            side="left", padx=(4, 0)
+        )
+
+        ttk.Label(body, text="帧率：").grid(row=5, column=0, sticky="w", pady=4)
+        fps_box = ttk.Frame(body)
+        fps_box.grid(row=5, column=1, columnspan=2, sticky="w", padx=(4, 0))
+        ttk.Entry(fps_box, textvariable=self.fps_var, width=8).pack(side="left")
+        ttk.Label(
+            fps_box, text="留空使用地图源帧率", foreground="#666"
+        ).pack(side="left", padx=(6, 0))
+
+        ttk.Label(body, text="导出时长：").grid(row=6, column=0, sticky="w", pady=4)
+        dur_box = ttk.Frame(body)
+        dur_box.grid(row=6, column=1, columnspan=2, sticky="w", padx=(4, 0))
+        ttk.Spinbox(
+            dur_box, from_=1, to=120, increment=1, width=8,
+            textvariable=self.duration_var,
+        ).pack(side="left")
+        ttk.Label(
+            dur_box, text="秒（按完整循环向上取整）", foreground="#666"
+        ).pack(side="left", padx=(6, 0))
+
+        ttk.Label(body, text="编码：").grid(row=7, column=0, sticky="w", pady=4)
+        ttk.Combobox(
+            body, textvariable=self.codec_var, width=38, state="readonly",
+            values=[text for text, _ in self.CODECS],
+        ).grid(row=7, column=1, columnspan=2, sticky="w", padx=(4, 0))
+
+        ttk.Label(
+            body,
+            text=(
+                "自动识别背景图、构造函数里的隐藏/移除/初始帧，以及所有自动循环播放的\n"
+                "Sprite；按最小公倍数合成无缝循环，奇数尺寸会自动裁掉 1px 以满足编码要求。"
+            ),
+            foreground="#555", justify="left",
+        ).grid(row=8, column=0, columnspan=3, sticky="w", pady=(10, 0))
+
+        self.hint_label = ttk.Label(body, textvariable=self.hint_var, foreground="#a33")
+        self.hint_label.grid(row=9, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        self._on_size_change()
+
+        buttons = ttk.Frame(body)
+        buttons.grid(row=10, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+        ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="开始导出", command=self._ok).pack(side="right", padx=6)
+
+    def _on_size_change(self, _event=None):
+        custom = self.size_var.get() == "自定义"
+        try:
+            self.custom_spin.configure(state="normal" if custom else "disabled")
+        except Exception:
+            pass
+
+    def _browse_swf(self):
+        path = filedialog.askopenfilename(
+            parent=self,
+            title="选择地图 scene.swf",
+            initialdir=self.initial_dir,
+            filetypes=[("Flash 场景 SWF", "*.swf"), ("所有文件", "*.*")],
+        )
+        if not path:
+            return
+        self.swf_var.set(path)
+        self.initial_dir = str(Path(path).parent)
+        if self.app.source_mode_var.get() and not self._out_user_edited:
+            new_out = str(Path(path).parent / self.app._source_subdir())
+            self.out_dir_var.set(new_out)
+            self._auto_out_dir = new_out
+
+    def _browse_out(self):
+        folder = filedialog.askdirectory(
+            parent=self,
+            title="选择地图视频输出目录",
+            initialdir=self.out_dir_var.get() or self.initial_dir,
+        )
+        if folder:
+            self.out_dir_var.set(folder)
+            self._out_user_edited = True
+
+    def _ok(self):
+        swf_text = self.swf_var.get().strip().strip('"')
+        if not swf_text:
+            messagebox.showerror("导出地图", "请选择地图 SWF 文件。", parent=self)
+            return
+        swf = Path(swf_text)
+        if not swf.is_file():
+            messagebox.showerror("导出地图", f"找不到文件：\n{swf}", parent=self)
+            return
+        out_text = self.out_dir_var.get().strip().strip('"')
+        if not out_text:
+            messagebox.showerror("导出地图", "请选择输出目录。", parent=self)
+            return
+        if self.size_var.get() == "自定义":
+            try:
+                target = int(self.custom_size_var.get())
+            except Exception:
+                messagebox.showerror("导出地图", "自定义分辨率无效。", parent=self)
+                return
+        else:
+            target = dict(self.RESOLUTIONS).get(self.size_var.get()) or 4096
+        if not (256 <= target <= 8192):
+            messagebox.showerror("导出地图", "分辨率需在 256–8192 之间。", parent=self)
+            return
+        fps_text = self.fps_var.get().strip()
+        fps = None
+        if fps_text:
+            try:
+                fps = float(fps_text)
+            except Exception:
+                messagebox.showerror("导出地图", "帧率无效。", parent=self)
+                return
+            if not (1.0 <= fps <= 60.0):
+                messagebox.showerror("导出地图", "帧率需在 1–60 之间。", parent=self)
+                return
+        try:
+            duration = float(self.duration_var.get())
+        except Exception:
+            messagebox.showerror("导出地图", "导出时长无效。", parent=self)
+            return
+        if not (1.0 <= duration <= 120.0):
+            messagebox.showerror("导出地图", "导出时长需在 1–120 秒之间。", parent=self)
+            return
+        filename = self.filename_var.get().strip().strip('"')
+        if filename:
+            filename = safe_name(Path(filename).name, 120)
+            if not filename.lower().endswith(".mov"):
+                filename += ".mov"
+        codec = dict(self.CODECS).get(self.codec_var.get(), "h264")
+        self.result = {
+            "swf": str(swf),
+            "out_dir": out_text,
+            "filename": filename,
+            "target": target,
+            "fps": fps,
+            "duration": duration,
+            "codec": codec,
         }
         self.destroy()
 
