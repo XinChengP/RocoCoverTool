@@ -52,13 +52,15 @@ from statistics import median
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.scrolledtext import ScrolledText
 from urllib.parse import quote, unquote
+import urllib.request
+from html import unescape
 
 from xfl_source import export_fla_to_svg, read_fla_meta
 from map_exporter import MapExporter, MapExportOptions, MapExportError
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 PRESETS_PATH = BASE_DIR / "presets.json"
@@ -1066,11 +1068,260 @@ def detect_magick() -> str:
 
 
 # ---------------------------------------------------------------------------
+# 在线素材下载（洛克王国官方 CDN）
+# ---------------------------------------------------------------------------
+
+RESOURCE_BASE = "https://res.17roco.qq.com"
+ANGEL_CONFIG_URL = f"{RESOURCE_BASE}/conf/Angel.config"
+RESOURCE_USER_AGENT = "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.0)"
+PET_CATALOG_MAX_AGE = 7 * 24 * 3600
+SPIRIT_DES_RE = re.compile(r"<SpiritDes\b([^>]*)/>", re.S)
+XML_ATTR_RE = re.compile(r'([A-Za-z0-9_]+)="([^"]*)"')
+
+
+def default_material_dir() -> str:
+    """默认素材保存目录：工具上一级（洛克王国资源根目录），否则用工具目录。"""
+    parent = BASE_DIR.parent
+    if parent.is_dir() and parent != BASE_DIR:
+        return str(parent)
+    return str(BASE_DIR / "素材下载")
+
+
+def resource_request(url: str) -> urllib.request.Request:
+    return urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": RESOURCE_USER_AGENT,
+            "Accept": "*/*",
+            "Cache-Control": "no-cache",
+        },
+    )
+
+
+def decompress_angel_config(raw: bytes) -> str:
+    """官方 Angel.config 是偏移若干字节后的 zlib 压缩 XML；兼容未压缩版本。"""
+    for offset in range(min(len(raw), 32)):
+        try:
+            data = zlib.decompress(raw[offset:])
+        except zlib.error:
+            continue
+        if b"<SpiritDes" in data or b"<data" in data:
+            return data.decode("utf-8", "replace")
+    if b"<SpiritDes" in raw:
+        return raw.decode("utf-8", "replace")
+    raise ValueError("无法解压官方配置文件")
+
+
+def parse_pet_catalog(text: str) -> list[dict]:
+    """从 Angel.config / AngelConfig.xml 中提取宠物列表（按编号去重排序）。"""
+    pets: list[dict] = []
+    seen: set[str] = set()
+    for match in SPIRIT_DES_RE.finditer(text):
+        attrs = dict(XML_ATTR_RE.findall(match.group(1)))
+        pid = str(attrs.get("id") or "").strip()
+        if not pid or pid in seen:
+            continue
+        src = str(attrs.get("src") or "").strip()
+        icon = str(attrs.get("iconSrc") or "").strip()
+        if not src and not icon:
+            continue
+        seen.add(pid)
+        pets.append({
+            "id": pid,
+            "num": int(pid) if pid.isdigit() else 0,
+            "name": unescape(str(attrs.get("name") or "")),
+            "src": src,
+            "previewSrc": str(attrs.get("previewSrc") or "").strip(),
+            "iconSrc": icon,
+            "skinnum": str(attrs.get("skinnum") or "0"),
+        })
+    pets.sort(key=lambda p: (p["num"], p["id"]))
+    return pets
+
+
+def local_angel_config_paths() -> list[Path]:
+    paths = []
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        paths.append(
+            Path(appdata) / "Tencent" / "MingXi" / "MxMicroClient"
+            / "config" / "AngelConfig.xml"
+        )
+    return paths
+
+
+def fetch_pet_catalog(cache_dir: Path, force: bool = False) -> tuple[list[dict], str]:
+    """读取/下载宠物列表，返回 (宠物列表, 来源说明)。依次尝试：
+    未过期 JSON 缓存 → 官方 Angel.config → 本机微端 AngelConfig.xml → 旧缓存。
+    """
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    json_path = cache_dir / "angel_pets.json"
+
+    def load_json_cache() -> tuple[list[dict] | None, float]:
+        if not json_path.is_file():
+            return None, 0.0
+        try:
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+            pets = data.get("pets") if isinstance(data, dict) else data
+            if isinstance(pets, list) and pets:
+                return pets, json_path.stat().st_mtime
+        except Exception:
+            pass
+        return None, 0.0
+
+    if not force:
+        cached, mtime = load_json_cache()
+        if cached and time.time() - mtime <= PET_CATALOG_MAX_AGE:
+            stamp = time.strftime("%Y-%m-%d", time.localtime(mtime))
+            return cached, f"本地缓存（{stamp}）"
+
+    text = None
+    source = ""
+    errors: list[str] = []
+    try:
+        with urllib.request.urlopen(resource_request(ANGEL_CONFIG_URL), timeout=25) as resp:
+            raw = resp.read()
+        text = decompress_angel_config(raw)
+        source = "官方配置"
+        try:
+            (cache_dir / "Angel.config").write_bytes(raw)
+        except OSError:
+            pass
+    except Exception as exc:
+        errors.append(f"在线获取失败：{exc}")
+
+    if text is None:
+        for candidate in local_angel_config_paths():
+            try:
+                if candidate.is_file():
+                    text = candidate.read_text(encoding="utf-8", errors="replace")
+                    source = f"本机微端配置（{candidate}）"
+                    break
+            except Exception as exc:
+                errors.append(f"读取 {candidate} 失败：{exc}")
+
+    old_cached, old_mtime = load_json_cache()
+    if text is None and old_cached:
+        stamp = time.strftime("%Y-%m-%d", time.localtime(old_mtime))
+        return old_cached, f"旧缓存（{stamp}）"
+
+    if text is None:
+        raise RuntimeError("；".join(errors) or "无法获取宠物列表")
+
+    pets = parse_pet_catalog(text)
+    if not pets:
+        raise RuntimeError("已获取配置，但没有解析到宠物数据")
+    try:
+        json_path.write_text(
+            json.dumps(
+                {"saved": time.strftime("%Y-%m-%d %H:%M:%S"), "pets": pets},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    return pets, source
+
+
+@dataclass
+class DownloadTask:
+    url: str
+    dest: Path
+    label: str
+    add_to_queue: bool = False
+
+
+class MaterialDownloadWorker(threading.Thread):
+    """后台下载素材文件并向界面发送进度事件。"""
+
+    def __init__(self, app, dialog, tasks: list[DownloadTask],
+                 stop_event: threading.Event):
+        super().__init__(daemon=True)
+        self.app = app
+        self.dialog = dialog
+        self.tasks = tasks
+        self.stop_event = stop_event
+
+    def _download(self, task: DownloadTask) -> int:
+        dest = task.dest
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".part")
+        size = 0
+        try:
+            with urllib.request.urlopen(
+                resource_request(task.url), timeout=30
+            ) as resp, open(tmp, "wb") as fh:
+                while True:
+                    if self.stop_event.is_set():
+                        raise RuntimeError("已取消")
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    size += len(chunk)
+            if size <= 0:
+                raise RuntimeError("服务器返回空文件")
+            tmp.replace(dest)
+            return size
+        except Exception:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            raise
+
+    def run(self) -> None:
+        total = len(self.tasks)
+        downloaded: list[Path] = []
+        added: list[Path] = []
+        failures: list[str] = []
+        canceled = False
+        for index, task in enumerate(self.tasks):
+            if self.stop_event.is_set():
+                canceled = True
+                break
+            self.app.post((
+                "material_progress", self.dialog, index, total,
+                f"正在下载 {index + 1}/{total}：{task.label}",
+            ))
+            try:
+                size = self._download(task)
+            except Exception as exc:
+                if isinstance(exc, RuntimeError) and str(exc) == "已取消":
+                    canceled = True
+                    break
+                failures.append(task.label)
+                self.app.post(("material_log", f"下载失败：{task.label}：{exc}"))
+                continue
+            downloaded.append(task.dest)
+            if task.add_to_queue:
+                added.append(task.dest)
+            self.app.post((
+                "material_log",
+                f"已下载：{task.dest}（{human_size(size)}）",
+            ))
+            self.app.post((
+                "material_progress", self.dialog, index + 1, total,
+                f"已完成 {index + 1}/{total}：{task.label}",
+            ))
+        if self.stop_event.is_set():
+            canceled = True
+        self.app.post((
+            "material_done", self.dialog, True, canceled,
+            downloaded, added, failures, total,
+        ))
+
+
+# ---------------------------------------------------------------------------
 # 配置
 # ---------------------------------------------------------------------------
 
 class Config:
     DEFAULTS = {
+        "download_dir": "",
         "ffdec": "",
         "magick": "",
         "ffmpeg": "",
@@ -1128,6 +1379,13 @@ class Config:
         self.data["source_subdir"] = subdir
         last = Path(str(self.data.get("last_dir") or Path.home()))
         self.data["last_dir"] = str(last if last.exists() else Path.home())
+        dl_dir = str(self.data.get("download_dir") or "").strip()
+        if not dl_dir:
+            dl_dir = default_material_dir()
+        dl_path = Path(dl_dir)
+        if not dl_path.is_absolute():
+            dl_path = BASE_DIR / dl_path
+        self.data["download_dir"] = str(dl_path)
 
     def save(self) -> None:
         try:
@@ -4145,6 +4403,7 @@ class App(tk.Tk):
         self.worker: threading.Thread | None = None
         self.pending_manifests: list[tuple[Path, dict]] | None = None
         self.pending_quick_action: tuple[str, Path] | None = None
+        self.material_dialog: MaterialDownloadDialog | None = None
 
         self._build_style()
         self._build_menu()
@@ -4327,6 +4586,9 @@ class App(tk.Tk):
         file_menu = tk.Menu(menubar, tearoff=0)
         file_menu.add_command(label="添加 SWF / FLA…", command=self.add_swfs)
         file_menu.add_command(label="添加文件夹…", command=self.add_folder)
+        file_menu.add_command(
+            label="在线素材下载…", command=self.open_material_download
+        )
         file_menu.add_separator()
         file_menu.add_command(label="选择输出目录…", command=self.choose_output_dir)
         file_menu.add_command(label="打开输出目录", command=self.open_output_dir)
@@ -4475,6 +4737,10 @@ class App(tk.Tk):
             buttons, text="导出地图循环视频…", command=self.export_map
         )
         self.btn_map.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(3, 0))
+        self.btn_material = ttk.Button(
+            buttons, text="在线素材下载…", command=self.open_material_download
+        )
+        self.btn_material.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(3, 0))
 
         self.queue_progress = ttk.Progressbar(frame, mode="determinate", maximum=1, value=0)
         self.queue_progress.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
@@ -7102,6 +7368,23 @@ class App(tk.Tk):
         )
         self.worker.start()
 
+    def _dialog_alive(self, dialog) -> bool:
+        try:
+            return bool(dialog is not None and dialog.winfo_exists())
+        except Exception:
+            return False
+
+    def open_material_download(self) -> None:
+        if self._dialog_alive(self.material_dialog):
+            try:
+                self.material_dialog.deiconify()
+                self.material_dialog.lift()
+                self.material_dialog.focus_set()
+            except tk.TclError:
+                pass
+            return
+        self.material_dialog = MaterialDownloadDialog(self)
+
     def export_map(self) -> None:
         if self.busy:
             return
@@ -7621,6 +7904,37 @@ class App(tk.Tk):
                 else:
                     messagebox.showerror(APP_TITLE, "临时导出失败，无法完成复制/打开操作。")
             self.refresh_queue_summary()
+        elif kind == "material_progress":
+            _, dialog, done, total, text = event
+            if self._dialog_alive(dialog):
+                dialog.on_progress(done, total, text)
+        elif kind == "material_log":
+            self.log(event[1])
+        elif kind == "material_catalog":
+            _, dialog, pets, source = event
+            if self._dialog_alive(dialog):
+                dialog.on_catalog(pets, source)
+        elif kind == "material_catalog_error":
+            _, dialog, msg = event
+            if self._dialog_alive(dialog):
+                dialog.on_catalog_error(msg)
+        elif kind == "material_done":
+            _, dialog, ok, canceled, paths, added, failures, total = event
+            for path in added:
+                try:
+                    path_obj = Path(path)
+                    if path_obj.is_file() and path_obj.suffix.lower() == ".swf":
+                        self.add_job(path_obj)
+                except Exception as exc:
+                    self.log(f"加入队列失败：{path}：{exc}")
+            self.refresh_queue_summary()
+            self.log(
+                f"在线素材下载结束：成功 {len(paths)}/{total}"
+                + ("（已停止）" if canceled else "")
+                + (f"，失败 {len(failures)}" if failures else "")
+            )
+            if self._dialog_alive(dialog):
+                dialog.on_done(ok, canceled, paths, added, failures, total)
         elif kind == "fla_heartbeat":
             self.status_var.set(event[1])
         elif kind == "fla_done":
@@ -8950,6 +9264,511 @@ class MapExportDialog(tk.Toplevel):
             "duration": duration,
             "codec": codec,
         }
+        self.destroy()
+
+
+class MaterialDownloadDialog(tk.Toplevel):
+    """在线素材下载：官方 CDN 的宠物动作 / 待机 SWF、图标、地图场景、NPC。"""
+
+    MAX_LIST_ROWS = 400
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.pets: list[dict] = []
+        self.pets_by_id: dict[str, dict] = {}
+        self.worker: MaterialDownloadWorker | None = None
+        self.catalog_worker: threading.Thread | None = None
+        self.stop_event = threading.Event()
+        self.running = False
+        self._search_after = None
+
+        self.title("在线素材下载")
+        self.geometry("960x680")
+        self.minsize(860, 560)
+        self.transient(app)
+
+        self.download_dir_var = tk.StringVar(
+            value=str(app.cfg.get("download_dir") or default_material_dir())
+        )
+        self.auto_queue_var = tk.BooleanVar(value=True)
+        self.pet_action_var = tk.BooleanVar(value=True)
+        self.pet_preview_var = tk.BooleanVar(value=True)
+        self.pet_icon_var = tk.BooleanVar(value=False)
+        self.search_var = tk.StringVar()
+        self.map_ids_var = tk.StringVar()
+        self.npc_ids_var = tk.StringVar()
+        self.count_var = tk.StringVar(value="宠物列表加载中…")
+        self.status_var = tk.StringVar(value="就绪")
+
+        self._build_ui()
+        self.search_var.trace_add("write", self._on_search_changed)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._load_catalog(force=False)
+
+    # -- 界面 ---------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        outer = ttk.Frame(self, padding=10)
+        outer.pack(fill="both", expand=True)
+        self.notebook = ttk.Notebook(outer)
+        self.notebook.pack(fill="both", expand=True)
+        self._build_pet_tab(self.notebook)
+        self._build_map_tab(self.notebook)
+        self._build_npc_tab(self.notebook)
+        self._build_bottom(outer)
+
+    def _build_pet_tab(self, notebook) -> None:
+        tab = ttk.Frame(notebook, padding=8)
+        notebook.add(tab, text="宠物素材")
+        tab.rowconfigure(1, weight=1)
+        tab.columnconfigure(0, weight=1)
+
+        top = ttk.Frame(tab)
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        ttk.Label(top, text="搜索：").pack(side="left")
+        ttk.Entry(top, textvariable=self.search_var, width=26).pack(
+            side="left", padx=(4, 8)
+        )
+        ttk.Label(
+            top, text="输入编号或名称；可按住 Ctrl / Shift 多选批量下载",
+            foreground="#666",
+        ).pack(side="left")
+        self.refresh_catalog_btn = ttk.Button(
+            top, text="刷新列表", command=lambda: self._load_catalog(force=True)
+        )
+        self.refresh_catalog_btn.pack(side="right")
+
+        self.pet_tree = ttk.Treeview(
+            tab,
+            columns=("id", "name", "src", "icon"),
+            show="headings",
+            selectmode="extended",
+            height=14,
+        )
+        for key, text, width, anchor in (
+            ("id", "编号", 70, "center"),
+            ("name", "名称", 220, "w"),
+            ("src", "动作 SWF", 140, "w"),
+            ("icon", "图标 PNG", 140, "w"),
+        ):
+            self.pet_tree.heading(key, text=text)
+            self.pet_tree.column(
+                key, width=width, anchor=anchor, stretch=(key == "name")
+            )
+        self.pet_tree.grid(row=1, column=0, sticky="nsew")
+        ysb = ttk.Scrollbar(tab, orient="vertical", command=self.pet_tree.yview)
+        ysb.grid(row=1, column=1, sticky="ns")
+        self.pet_tree.configure(yscrollcommand=ysb.set)
+        self.pet_tree.bind("<Double-1>", lambda _e: self.start_download())
+
+        opts = ttk.Frame(tab)
+        opts.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Label(opts, text="下载内容：").pack(side="left")
+        ttk.Checkbutton(
+            opts, text="动作 SWF（战斗等全部动作）", variable=self.pet_action_var
+        ).pack(side="left", padx=(4, 10))
+        ttk.Checkbutton(
+            opts, text="待机预览 SWF", variable=self.pet_preview_var
+        ).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(
+            opts, text="图标 PNG", variable=self.pet_icon_var
+        ).pack(side="left")
+        ttk.Label(opts, textvariable=self.count_var, foreground="#666").pack(
+            side="right"
+        )
+
+    def _build_map_tab(self, notebook) -> None:
+        tab = ttk.Frame(notebook, padding=8)
+        notebook.add(tab, text="地图场景")
+        tab.columnconfigure(1, weight=1)
+        ttk.Label(tab, text="地图编号（多个用逗号或空格分隔）：").grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Entry(tab, textvariable=self.map_ids_var, width=32).grid(
+            row=0, column=1, sticky="w", padx=(6, 0)
+        )
+        ttk.Label(
+            tab,
+            text=(
+                "示例：103 = 云烟桃源。\n"
+                "将下载 res/scene/<编号>/scene.swf，"
+                "保存到  保存目录/地图/<编号>/scene.swf。"
+            ),
+            foreground="#666",
+            justify="left",
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(10, 0))
+
+    def _build_npc_tab(self, notebook) -> None:
+        tab = ttk.Frame(notebook, padding=8)
+        notebook.add(tab, text="NPC 人物")
+        tab.columnconfigure(1, weight=1)
+        ttk.Label(tab, text="NPC 编号（多个用逗号或空格分隔）：").grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Entry(tab, textvariable=self.npc_ids_var, width=32).grid(
+            row=0, column=1, sticky="w", padx=(6, 0)
+        )
+        ttk.Label(
+            tab,
+            text=(
+                "示例：145100 = 熙铭将军。\n"
+                "将下载 res/npc/<编号>/<编号>.swf 和 preview.png，"
+                "保存到  保存目录/NPC/<编号>/。"
+            ),
+            foreground="#666",
+            justify="left",
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(10, 0))
+
+    def _build_bottom(self, outer) -> None:
+        box = ttk.Frame(outer, padding=(0, 10, 0, 0))
+        box.pack(fill="x")
+        box.columnconfigure(1, weight=1)
+
+        ttk.Label(box, text="保存目录：").grid(row=0, column=0, sticky="w", pady=3)
+        ttk.Entry(box, textvariable=self.download_dir_var).grid(
+            row=0, column=1, sticky="ew", padx=6
+        )
+        ttk.Button(box, text="选择…", command=self._choose_dir).grid(
+            row=0, column=2, padx=(0, 4)
+        )
+        ttk.Button(box, text="打开", command=self._open_dir).grid(row=0, column=3)
+
+        row1 = ttk.Frame(box)
+        row1.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(4, 2))
+        ttk.Checkbutton(
+            row1, text="下载完成后把 SWF 加入队列", variable=self.auto_queue_var
+        ).pack(side="left")
+        ttk.Label(
+            row1, text="官方 CDN：res.17roco.qq.com", foreground="#666"
+        ).pack(side="left", padx=(10, 0))
+
+        self.progress = ttk.Progressbar(box, mode="determinate", maximum=1, value=0)
+        self.progress.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(6, 2))
+
+        actions = ttk.Frame(box)
+        actions.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(4, 0))
+        self.start_btn = ttk.Button(
+            actions, text="开始下载", command=self.start_download
+        )
+        self.start_btn.pack(side="left")
+        self.stop_btn = ttk.Button(
+            actions, text="停止", command=self.stop_download, state="disabled"
+        )
+        self.stop_btn.pack(side="left", padx=(6, 0))
+        ttk.Label(
+            actions, textvariable=self.status_var, foreground="#555"
+        ).pack(side="left", padx=(12, 0))
+        ttk.Button(actions, text="关闭", command=self._on_close).pack(side="right")
+
+    # -- 宠物列表 -----------------------------------------------------
+
+    def _load_catalog(self, force: bool = False) -> None:
+        if self.catalog_worker is not None and self.catalog_worker.is_alive():
+            return
+        self.count_var.set("宠物列表加载中…")
+        try:
+            self.refresh_catalog_btn.configure(state="disabled")
+        except tk.TclError:
+            pass
+        cache_dir = Path(self.app.cfg.get("cache_dir"))
+
+        def work() -> None:
+            try:
+                pets, source = fetch_pet_catalog(cache_dir, force=force)
+            except Exception as exc:
+                self.app.post(("material_catalog_error", self, str(exc)))
+                return
+            self.app.post(("material_catalog", self, pets, source))
+
+        self.catalog_worker = threading.Thread(target=work, daemon=True)
+        self.catalog_worker.start()
+
+    def on_catalog(self, pets: list[dict], source: str) -> None:
+        self.pets = list(pets)
+        self.pets_by_id = {str(p["id"]): p for p in self.pets}
+        try:
+            self.refresh_catalog_btn.configure(state="normal")
+        except tk.TclError:
+            pass
+        self.app.log(f"宠物素材列表已加载：{len(self.pets)} 只（{source}）")
+        self._refresh_pet_list()
+
+    def on_catalog_error(self, msg: str) -> None:
+        try:
+            self.refresh_catalog_btn.configure(state="normal")
+        except tk.TclError:
+            pass
+        if self.pets:
+            self.count_var.set(f"刷新失败，继续使用已加载的 {len(self.pets)} 只宠物")
+            self.app.log(f"宠物列表刷新失败：{msg}")
+        else:
+            self.count_var.set("宠物列表加载失败")
+            messagebox.showerror(
+                "在线素材下载", f"无法获取宠物列表：\n{msg}", parent=self
+            )
+
+    def _on_search_changed(self, *_args) -> None:
+        if self._search_after is not None:
+            try:
+                self.after_cancel(self._search_after)
+            except Exception:
+                pass
+        self._search_after = self.after(180, self._refresh_pet_list)
+
+    def _refresh_pet_list(self) -> None:
+        self._search_after = None
+        query = self.search_var.get().strip().lower()
+        if not query:
+            matches = self.pets
+        else:
+            matches = [
+                p for p in self.pets
+                if query in str(p["id"])
+                or query in str(p["name"]).lower()
+                or query in str(p["src"]).lower()
+                or query in str(p.get("previewSrc", "")).lower()
+            ]
+        total = len(matches)
+        shown = matches[: self.MAX_LIST_ROWS]
+        try:
+            self.pet_tree.delete(*self.pet_tree.get_children())
+        except tk.TclError:
+            pass
+        for pet in shown:
+            try:
+                self.pet_tree.insert(
+                    "", "end", iid=str(pet["id"]),
+                    values=(pet["id"], pet["name"], pet["src"], pet["iconSrc"]),
+                )
+            except tk.TclError:
+                pass
+        if query:
+            suffix = (
+                f"，仅显示前 {self.MAX_LIST_ROWS} 条"
+                if total > self.MAX_LIST_ROWS else ""
+            )
+            self.count_var.set(f"匹配 {total} 只{suffix} · 共 {len(self.pets)} 只")
+        else:
+            suffix = (
+                f"，仅显示前 {self.MAX_LIST_ROWS} 条，输入编号或名称缩小范围"
+                if total > self.MAX_LIST_ROWS else ""
+            )
+            self.count_var.set(f"共 {total} 只宠物{suffix}")
+
+    # -- 下载 ---------------------------------------------------------
+
+    @staticmethod
+    def _parse_ids(text: str) -> list[str]:
+        out: list[str] = []
+        for token in re.findall(r"\d+", text or ""):
+            if token not in out:
+                out.append(token)
+        return out
+
+    def start_download(self, *_args) -> None:
+        if self.running:
+            return
+        root_text = self.download_dir_var.get().strip().strip('"')
+        if not root_text:
+            messagebox.showinfo("在线素材下载", "请先选择保存目录。", parent=self)
+            return
+        root = Path(root_text)
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            messagebox.showerror(
+                "在线素材下载", f"无法创建保存目录：\n{root}\n{exc}", parent=self
+            )
+            return
+        self.app.cfg.set("download_dir", str(root))
+        self.app.cfg.save()
+
+        tab_index = self.notebook.index(self.notebook.select())
+        add_queue = bool(self.auto_queue_var.get())
+        tasks: list[DownloadTask] = []
+
+        if tab_index == 0:
+            ids = [
+                iid for iid in self.pet_tree.selection()
+                if str(iid) in self.pets_by_id
+            ]
+            if not ids:
+                messagebox.showinfo(
+                    "在线素材下载", "请先在列表里选择至少一只宠物。", parent=self
+                )
+                return
+            if not (
+                self.pet_action_var.get()
+                or self.pet_preview_var.get()
+                or self.pet_icon_var.get()
+            ):
+                messagebox.showinfo(
+                    "在线素材下载", "请至少勾选一种下载内容。", parent=self
+                )
+                return
+            for pid in ids:
+                pet = self.pets_by_id[str(pid)]
+                folder_name = (
+                    f"{pet['num']:04d}{safe_name(pet['name'])}"
+                    if pet["num"] else safe_name(pet["id"])
+                )
+                folder = root / folder_name
+                if self.pet_action_var.get() and pet["src"]:
+                    name = Path(pet["src"]).name
+                    tasks.append(DownloadTask(
+                        f"{RESOURCE_BASE}/res/combat/spirits/{quote(name)}",
+                        folder / name, f"{pet['name']} 动作 SWF", add_queue,
+                    ))
+                if self.pet_preview_var.get() and pet["previewSrc"]:
+                    name = Path(pet["previewSrc"]).name
+                    tasks.append(DownloadTask(
+                        f"{RESOURCE_BASE}/res/combat/previews/{quote(name)}",
+                        folder / name, f"{pet['name']} 待机 SWF", add_queue,
+                    ))
+                if self.pet_icon_var.get() and pet["iconSrc"]:
+                    name = Path(pet["iconSrc"]).name
+                    tasks.append(DownloadTask(
+                        f"{RESOURCE_BASE}/res/combat/icons/{quote(name)}",
+                        folder / name, f"{pet['name']} 图标 PNG", False,
+                    ))
+        elif tab_index == 1:
+            ids = self._parse_ids(self.map_ids_var.get())
+            if not ids:
+                messagebox.showinfo(
+                    "在线素材下载", "请输入地图编号，例如 103。", parent=self
+                )
+                return
+            for mid in ids:
+                tasks.append(DownloadTask(
+                    f"{RESOURCE_BASE}/res/scene/{mid}/scene.swf",
+                    root / "地图" / mid / "scene.swf",
+                    f"地图 {mid} scene.swf", add_queue,
+                ))
+        else:
+            ids = self._parse_ids(self.npc_ids_var.get())
+            if not ids:
+                messagebox.showinfo(
+                    "在线素材下载", "请输入 NPC 编号，例如 145100。", parent=self
+                )
+                return
+            for nid in ids:
+                tasks.append(DownloadTask(
+                    f"{RESOURCE_BASE}/res/npc/{nid}/{nid}.swf",
+                    root / "NPC" / nid / f"{nid}.swf",
+                    f"NPC {nid} 动作 SWF", add_queue,
+                ))
+                tasks.append(DownloadTask(
+                    f"{RESOURCE_BASE}/res/npc/{nid}/preview.png",
+                    root / "NPC" / nid / "preview.png",
+                    f"NPC {nid} 预览 PNG", False,
+                ))
+
+        if not tasks:
+            messagebox.showinfo("在线素材下载", "没有可下载的素材。", parent=self)
+            return
+
+        self.running = True
+        self.stop_event = threading.Event()
+        self.progress.configure(maximum=max(1, len(tasks)), value=0)
+        self.status_var.set(f"开始下载 {len(tasks)} 个文件…")
+        self.start_btn.configure(state="disabled")
+        self.stop_btn.configure(state="normal")
+        self.app.log(f"开始在线素材下载：{len(tasks)} 个文件 → {root}")
+        self.worker = MaterialDownloadWorker(self.app, self, tasks, self.stop_event)
+        self.worker.start()
+
+    def stop_download(self) -> None:
+        if self.running:
+            self.stop_event.set()
+            self.status_var.set("正在停止…")
+
+    def on_progress(self, done: int, total: int, text: str) -> None:
+        try:
+            self.progress.configure(maximum=max(1, total), value=done)
+            self.status_var.set(text)
+        except tk.TclError:
+            pass
+
+    def on_done(self, ok: bool, canceled: bool, paths: list[Path],
+                added: list[Path], failures: list[str], total: int) -> None:
+        self.running = False
+        try:
+            self.start_btn.configure(state="normal")
+            self.stop_btn.configure(state="disabled")
+        except tk.TclError:
+            pass
+        if canceled:
+            self.status_var.set(f"已停止：完成 {len(paths)}/{total}")
+        elif failures:
+            self.status_var.set(f"完成 {len(paths)}/{total}，失败 {len(failures)}")
+        else:
+            self.status_var.set(f"全部完成：{len(paths)} 个文件")
+
+        if failures:
+            names = "\n".join(f"· {name}" for name in failures[:10])
+            extra = (
+                f"\n… 另有 {len(failures) - 10} 个失败"
+                if len(failures) > 10 else ""
+            )
+            messagebox.showwarning(
+                "在线素材下载",
+                f"下载完成，但有 {len(failures)} 个文件失败：\n{names}{extra}",
+                parent=self,
+            )
+        elif canceled:
+            messagebox.showinfo(
+                "在线素材下载",
+                f"已停止，成功 {len(paths)}/{total} 个文件。",
+                parent=self,
+            )
+        else:
+            extra = (
+                f"\n已加入队列 {len(added)} 个 SWF。"
+                if added and self.auto_queue_var.get() else ""
+            )
+            messagebox.showinfo(
+                "在线素材下载",
+                f"下载完成：{len(paths)} 个文件。{extra}",
+                parent=self,
+            )
+
+    # -- 目录与关闭 ---------------------------------------------------
+
+    def _choose_dir(self) -> None:
+        folder = filedialog.askdirectory(
+            title="选择素材保存目录",
+            initialdir=self.download_dir_var.get() or default_material_dir(),
+            parent=self,
+        )
+        if folder:
+            self.download_dir_var.set(folder)
+
+    def _open_dir(self) -> None:
+        root_text = self.download_dir_var.get().strip() or default_material_dir()
+        root = Path(root_text)
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            messagebox.showerror(
+                "在线素材下载", f"无法打开目录：{root}\n{exc}", parent=self
+            )
+            return
+        self.app._open_path(root)
+
+    def _on_close(self) -> None:
+        if self.running:
+            if not messagebox.askyesno(
+                "在线素材下载", "正在下载，停止并关闭窗口？", parent=self
+            ):
+                return
+            self.stop_event.set()
+            try:
+                if self.worker is not None:
+                    self.worker.join(timeout=1.0)
+            except Exception:
+                pass
+        self.app.material_dialog = None
         self.destroy()
 
 
