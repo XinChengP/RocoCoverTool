@@ -23,6 +23,7 @@ import shutil
 import threading
 import time
 import xml.etree.ElementTree as ET
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -609,14 +610,18 @@ def analyze_scene(
         if 0 in stops:
             return "static", info.frame_count
         if stops:
-            return "oneshot", info.frame_count
+            # 播放到 stop() 所在帧后停住：最终静止画面应是 stop 帧而不是第 1 帧
+            rest = max(stops.keys()) + 1
+            rest = max(1, min(info.frame_count, rest))
+            return "oneshot", rest
         return "loop", info.frame_count
 
     raw_anims: list[dict] = []
     overrides: list[dict] = []
     removed_instances: list[dict] = []
 
-    def walk(placements: dict, parent_matrix, path: str, depth_guard: int = 0):
+    def walk(placements: dict, parent_matrix, path: str, depth_guard: int = 0,
+             root_char: int | None = None, z_path: tuple = ()):
         if depth_guard > 64:
             return
         for depth in sorted(placements):
@@ -629,6 +634,8 @@ def analyze_scene(
                 removed_instances.append({"sid": char, "name": name})
                 continue
             matrix = mat_mul(parent_matrix, p["M"])
+            z_key = z_path + (depth,)
+            top_char = root_char if root_char is not None else char
             analysis.placement_count += 1
             if name and name in analysis.goto:
                 info = sprites.get(char)
@@ -640,6 +647,8 @@ def analyze_scene(
                             "name": name,
                             "frame": frame_no,
                             "M": matrix,
+                            "root_char": top_char,
+                            "z_key": z_key,
                         })
                         continue
             info = sprites.get(char)
@@ -653,8 +662,19 @@ def analyze_scene(
                     "frames": frames,
                     "M": matrix,
                     "path": path,
+                    "root_char": top_char,
+                    "z_key": z_key,
                 })
             elif kind == "oneshot":
+                # 首次播放会停在 stop 帧，用该帧作为静态叠加层
+                overrides.append({
+                    "sid": char,
+                    "name": name,
+                    "frame": frames,
+                    "M": matrix,
+                    "root_char": top_char,
+                    "z_key": z_key,
+                })
                 continue
             else:
                 walk(
@@ -662,6 +682,8 @@ def analyze_scene(
                     matrix,
                     f"{path}/{char}@{depth}",
                     depth_guard + 1,
+                    top_char,
+                    z_key,
                 )
 
     walk(model["root_frames"][0], IDENTITY, "")
@@ -713,7 +735,8 @@ def analyze_scene(
 # SVG 处理
 # ---------------------------------------------------------------------------
 
-def _bg_rect_patch(root, stage_w: float, stage_h: float, bg_name: str | None):
+def _bg_rect_patch(root, stage_w: float, stage_h: float, bg_name: str | None,
+                   include_bg: bool = True):
     target = None
     parent = None
     parent_map = {child: par for par in root.iter() for child in par}
@@ -726,6 +749,10 @@ def _bg_rect_patch(root, stage_w: float, stage_h: float, bg_name: str | None):
             target = el
             parent = parent_map.get(el)
             break
+    if not include_bg:
+        if target is not None and parent is not None:
+            parent.remove(target)
+        return
     if target is None:
         groups = [c for c in list(root) if _local(c.tag) == "g"]
         parent = groups[0] if groups else root
@@ -756,10 +783,31 @@ def patch_base_svg(
     bg_name: str | None,
     remove_names: set[str],
     remove_chars: set[int],
+    stage_root_keep: set[int] | None = None,
+    include_bg: bool = True,
 ) -> None:
     tree = ET.parse(main_svg)
     root = tree.getroot()
-    _bg_rect_patch(root, stage_w, stage_h, bg_name)
+    _bg_rect_patch(root, stage_w, stage_h, bg_name, include_bg)
+
+    # 只保留指定顶层舞台对象（用于按深度拆出底图分层，保持动画与静态元素前后关系）
+    if stage_root_keep is not None:
+        stage_group = None
+        for child in root:
+            if _local(child.tag) == "g":
+                stage_group = child
+                break
+        if stage_group is not None:
+            for child in list(stage_group):
+                if _local(child.tag) != "use":
+                    continue
+                char_text = _attr(child, "characterId")
+                try:
+                    char = int(char_text) if char_text not in (None, "") else None
+                except ValueError:
+                    char = None
+                if char not in stage_root_keep:
+                    stage_group.remove(child)
 
     parent_map = {child: par for par in root.iter() for child in par}
     to_remove = []
@@ -788,6 +836,82 @@ def patch_base_svg(
         '<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n' + xml,
         encoding="utf-8",
     )
+
+
+def stage_root_uses(main_svg: Path) -> list[tuple[int | None, str]]:
+    """返回主 SVG 顶层舞台 <g> 下按绘制顺序排列的 <use>（characterId, id）。"""
+    try:
+        tree = ET.parse(main_svg)
+    except Exception:
+        return []
+    root = tree.getroot()
+    stage = None
+    for child in root:
+        if _local(child.tag) == "g":
+            stage = child
+            break
+    if stage is None:
+        return []
+    out: list[tuple[int | None, str]] = []
+    for child in stage:
+        if _local(child.tag) != "use":
+            continue
+        char_text = _attr(child, "characterId")
+        try:
+            char = int(char_text) if char_text not in (None, "") else None
+        except ValueError:
+            char = None
+        out.append((char, child.get("id") or ""))
+    return out
+
+
+def plan_base_bands(stage_roots: list[tuple[int | None, str]],
+                    analysis) -> list[dict]:
+    """按顶层舞台对象拆底图分层，并把动画/覆盖层挂到对应的前后位置。"""
+    root_chars = {c for c, _n in stage_roots if c is not None}
+    anim_by: dict = defaultdict(list)
+    for idx, anim in enumerate(analysis.animations):
+        anim_by[anim.get("root_char")].append(
+            (anim.get("z_key") or (), "anim", idx)
+        )
+    ov_by: dict = defaultdict(list)
+    for idx, item in enumerate(analysis.overrides):
+        ov_by[item.get("root_char")].append(
+            (item.get("z_key") or (), "override", idx)
+        )
+    keys = list(anim_by.keys()) + list(ov_by.keys())
+    if (not stage_roots
+            or any(k is None or k not in root_chars for k in keys)):
+        items = (
+            [("anim", i) for i in range(len(analysis.animations))]
+            + [("override", i) for i in range(len(analysis.overrides))]
+        )
+        return [{"roots": [c for c, _n in stage_roots], "items": items,
+                 "keep_all": True}]
+
+    bands: list[dict] = []
+    pending: list[int] = []
+    for char, _name in stage_roots:
+        if char is None:
+            pending.append(char)
+            continue
+        items = sorted(
+            anim_by.get(char, []) + ov_by.get(char, []),
+            key=lambda x: x[0],
+        )
+        if items:
+            if pending:
+                bands.append({"roots": pending[:], "items": []})
+                pending = []
+            bands.append({
+                "roots": [char],
+                "items": [(kind, idx) for _z, kind, idx in items],
+            })
+        else:
+            pending.append(char)
+    if pending:
+        bands.append({"roots": pending[:], "items": []})
+    return bands
 
 
 def make_layer_svg(
@@ -921,6 +1045,49 @@ class MapExporter:
         if not png.is_file() or png.stat().st_size == 0:
             raise MapExportError(f"SVG 渲染失败：{svg.name}")
 
+    def _prepare_bg_image(self, bg_file: Path, cache_dir: Path,
+                          target_w: int, target_h: int) -> str:
+        """把 960×560 左右的底图用 Lanczos 预放大到目标尺寸并轻微锐化。
+
+        直接让 SVG 渲染器缩放内嵌位图会偏软；预放大后 base SVG 里的 <image>
+        与输出像素 1:1，底图边缘更清晰。结果按目标尺寸缓存。
+        """
+        bg_up = cache_dir / f"bg_up_{target_w}x{target_h}.png"
+        if not bg_up.is_file() or bg_up.stat().st_size == 0:
+            src_w = src_h = 0
+            code, out, _err = self.tool.run_capture(
+                [self.tool.magick, "identify", "-format", "%w %h", str(bg_file)],
+                timeout=30,
+            )
+            if code == 0 and out:
+                parts = out.strip().split()
+                if len(parts) >= 2:
+                    try:
+                        src_w, src_h = int(parts[0]), int(parts[1])
+                    except ValueError:
+                        src_w = src_h = 0
+            cmd = [
+                self.tool.magick, str(bg_file),
+                "-filter", "Lanczos",
+                "-resize", f"{target_w}x{target_h}!",
+            ]
+            if src_w > 0 and max(target_w / src_w, target_h / src_h) > 1.1:
+                cmd += ["-unsharp", "0x0.6+0.7+0.008"]
+            cmd += ["-depth", "8", str(bg_up)]
+            try:
+                self._run(cmd, "高质量放大底图", timeout=300, announce=False)
+            except MapExportError:
+                # 失败则退回直接复制原图，不阻塞导出
+                try:
+                    bg_up.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                bg_copy = cache_dir / bg_file.name
+                if bg_copy.resolve() != bg_file.resolve():
+                    shutil.copy2(bg_file, bg_copy)
+                return bg_copy.name
+        return bg_up.name
+
     def _report(self, fraction: float, text: str) -> None:
         if self._progress_cb:
             try:
@@ -1040,21 +1207,30 @@ class MapExporter:
 
             bg_name = None
             if analysis.bg_file and analysis.bg_file.is_file():
-                bg_copy = cache_dir / analysis.bg_file.name
-                if bg_copy.resolve() != analysis.bg_file.resolve():
-                    shutil.copy2(analysis.bg_file, bg_copy)
-                bg_name = bg_copy.name
-            base_svg = cache_dir / "base_stage.svg"
+                bg_name = self._prepare_bg_image(
+                    analysis.bg_file, cache_dir, target_w, target_h
+                )
             main_svg = self._main_frame_svg(cache_dir / "main_svg")
-            patch_base_svg(
-                main_svg, base_svg, stage_w, stage_h, target_w, target_h,
-                bg_name, remove_names, anim_ids,
+            stage_roots = stage_root_uses(main_svg)
+            bands = plan_base_bands(stage_roots, analysis)
+            self._log(
+                f"渲染底图 {target_w}×{target_h}（按深度分 {len(bands)} 层）…"
             )
-
-            base_png = staging / "base.png"
-            self._log(f"渲染底图 {target_w}×{target_h}…")
             self._report(0.30, f"渲染底图 {target_w}×{target_h}…")
-            self._render(base_svg, base_png, "渲染地图底图", announce=False)
+            for bi, band in enumerate(bands):
+                band_svg = cache_dir / f"base_stage_{bi}.svg"
+                patch_base_svg(
+                    main_svg, band_svg, stage_w, stage_h, target_w, target_h,
+                    bg_name if bi == 0 else None, remove_names,
+                    anim_ids | override_ids,
+                    stage_root_keep=(None if band.get("keep_all")
+                                     else set(band["roots"])),
+                    include_bg=(bi == 0),
+                )
+                band_png = staging / f"base_{bi}.png"
+                self._render(band_svg, band_png, f"渲染底图 {bi + 1}/{len(bands)}",
+                             announce=False)
+                band["png"] = band_png
 
             # 预处理放置：动画实例 → 图层
             layers = []
@@ -1150,24 +1326,36 @@ class MapExporter:
             self._log(f"合成 {cycle} 帧循环画面…")
             self._report(0.71, f"合成 {cycle} 帧循环画面…")
 
-            override_cmds = []
-            for layer in override_layers:
-                key = f"o{layer['index']}"
-                entry = rendered.get(key)
-                if entry:
-                    png, ox, oy = entry
-                    override_cmds.append((png, ox, oy))
+            # 每个底图分层 + 其上的动画/覆盖层，按 SWF 显示列表深度交错合成
+            band_cmds = []
+            for band in bands:
+                ordered: list[tuple[str, int, tuple[Path, int, int] | None]] = []
+                for kind, idx in band["items"]:
+                    if kind == "override":
+                        entry = rendered.get(f"o{idx}")
+                        if entry:
+                            ordered.append(("static", idx, entry))
+                    else:
+                        ordered.append(("anim", idx, None))
+                band_cmds.append((band["png"], ordered))
 
             anim_cmds: list[list[tuple[Path, int, int]]] = []
             for t in range(cycle):
-                frame_layers = list(override_cmds)
-                for layer in layers:
-                    n = max(1, min(layer["count"], len(layer["frames"])))
-                    fi = t % n
-                    entry = rendered.get(f"a{layer['index']}_{fi:04d}")
-                    if entry:
-                        png, ox, oy = entry
-                        frame_layers.append((png, ox, oy))
+                frame_layers: list[tuple[Path, int, int]] = []
+                for band_png, ordered in band_cmds:
+                    frame_layers.append((band_png, 0, 0))
+                    for kind, idx, entry in ordered:
+                        if kind == "static":
+                            png, ox, oy = entry
+                            frame_layers.append((png, ox, oy))
+                        else:
+                            layer = layers[idx]
+                            n = max(1, min(layer["count"], len(layer["frames"])))
+                            fi = t % n
+                            found = rendered.get(f"a{idx}_{fi:04d}")
+                            if found:
+                                png, ox, oy = found
+                                frame_layers.append((png, ox, oy))
                 anim_cmds.append(frame_layers)
 
             compose_workers = 2 if target > 4096 else 3
@@ -1175,12 +1363,15 @@ class MapExporter:
             def compose_one(t: int):
                 self._check_cancel()
                 out_png = frame_dir / f"frame_{t + 1:04d}.png"
-                cmd = [self.tool.magick, str(base_png)]
+                cmd = [self.tool.magick]
                 for png, ox, oy in anim_cmds[t]:
-                    cmd += [
-                        "(", str(png), "-repage",
-                        f"{ox:+d}{oy:+d}", ")",
-                    ]
+                    if ox == 0 and oy == 0:
+                        cmd += ["(", str(png), ")"]
+                    else:
+                        cmd += [
+                            "(", str(png), "-repage",
+                            f"{ox:+d}{oy:+d}", ")",
+                        ]
                 cmd += [
                     "-background", "none", "-layers", "flatten",
                     "-depth", "8", str(out_png),
@@ -1228,12 +1419,20 @@ class MapExporter:
             vf = []
             if even_w != target_w or even_h != target_h:
                 vf.append(f"crop={even_w}:{even_h}:0:0")
+            vf.append("scale=out_color_matrix=bt709:out_range=tv")
             if options.codec == "prores":
                 cmd += ["-c:v", "prores_ks", "-profile:v", "3",
-                        "-pix_fmt", "yuv422p10le", "-vendor", "apl0"]
+                        "-pix_fmt", "yuv422p10le", "-vendor", "apl0",
+                        "-qscale:v", "4",
+                        "-colorspace", "bt709", "-color_primaries", "bt709",
+                        "-color_trc", "bt709"]
             else:
                 cmd += ["-c:v", "libx264", "-preset", "slow",
-                        "-crf", "15", "-pix_fmt", "yuv420p"]
+                        "-crf", "10", "-pix_fmt", "yuv420p",
+                        "-tune", "animation",
+                        "-colorspace", "bt709", "-color_primaries", "bt709",
+                        "-color_trc", "bt709", "-color_range", "tv"]
+            cmd += ["-sws_flags", "accurate_rnd+full_chroma_int"]
             if vf:
                 cmd += ["-vf", ",".join(vf)]
             cmd += [

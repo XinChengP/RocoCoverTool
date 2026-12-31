@@ -30,6 +30,7 @@ from __future__ import annotations
 import ctypes
 import copy
 import hashlib
+import io
 import json
 import math
 import os
@@ -52,6 +53,7 @@ from statistics import median
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.scrolledtext import ScrolledText
 from urllib.parse import quote, unquote
+import urllib.error
 import urllib.request
 from html import unescape
 
@@ -60,7 +62,7 @@ from map_exporter import MapExporter, MapExportOptions, MapExportError
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 PRESETS_PATH = BASE_DIR / "presets.json"
@@ -416,6 +418,123 @@ def make_stripped_svg(src: Path, out_dir: Path) -> Path:
         text = FILTER_ATTR_RE.sub("", text)
         dst.write_text(rebase_svg_text(text, src.parent, dst.parent), encoding="utf-8")
     return dst
+
+
+SVG_FILTER_PAD_MARK = "data-roco-pad"
+SVG_FILTER_TAG_RE = re.compile(r"<filter\b([^>]*)>(.*?)</filter>", re.S)
+SVG_BLUR_TAG_RE = re.compile(r"<feGaussianBlur\b([^>]*?)/?>", re.S)
+SVG_OFFSET_TAG_RE = re.compile(r"<feOffset\b([^>]*?)/?>", re.S)
+SVG_ATTR_RE = re.compile(r'([A-Za-z0-9_:-]+)="([^"]*)"')
+
+
+def svg_filter_padding(text: str) -> float:
+    """估算 SVG 滤镜（高斯模糊/偏移）需要向外扩展多少像素的透明边距。"""
+    if "<filter" not in text:
+        return 0.0
+    pads: list[tuple[float, float]] = []
+    for match in SVG_FILTER_TAG_RE.finditer(text):
+        body = match.group(2)
+        sx2 = sy2 = 0.0
+        dx = dy = 0.0
+        for blur in SVG_BLUR_TAG_RE.finditer(body):
+            attrs = dict(SVG_ATTR_RE.findall(blur.group(1)))
+            parts = (attrs.get("stdDeviation") or "0").replace(",", " ").split()
+            try:
+                ux = float(parts[0]) if parts else 0.0
+                uy = float(parts[1]) if len(parts) > 1 else ux
+            except ValueError:
+                ux = uy = 0.0
+            sx2 += ux * ux
+            sy2 += uy * uy
+        for off in SVG_OFFSET_TAG_RE.finditer(body):
+            attrs = dict(SVG_ATTR_RE.findall(off.group(1)))
+            try:
+                dx += float(attrs.get("dx") or 0.0)
+                dy += float(attrs.get("dy") or 0.0)
+            except ValueError:
+                pass
+        pads.append((
+            abs(dx) + 3.0 * math.sqrt(sx2),
+            abs(dy) + 3.0 * math.sqrt(sy2),
+        ))
+    if not pads:
+        return 0.0
+    value = max(max(px, py) for px, py in pads)
+    return min(256.0, float(math.ceil(value)) + 2.0)
+
+
+def ensure_svg_filter_padding(svg: Path) -> bool:
+    """给带滤镜的 FFDec 帧 SVG 加透明边距，防止发光/阴影被画布边缘裁掉。
+
+    保持画布原点不变：把所有绘制内容包进 translate(pad, pad) 的 <g>，
+    同时把根节点 width/height 扩大 2*pad；已处理过的文件带 data-roco-pad 标记。
+    """
+    svg = Path(svg)
+    try:
+        text = svg.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    if "<filter" not in text or SVG_FILTER_PAD_MARK in text[:1200]:
+        return False
+    root_start = text.find("<svg")
+    end = text.find(">", root_start)
+    if root_start < 0 or end < 0:
+        return False
+    pad = svg_filter_padding(text)
+    if pad <= 0:
+        return False
+    head = text[:end]
+    wm = re.search(r'width="([0-9.]+)(?:px)?"', head)
+    hm = re.search(r'height="([0-9.]+)(?:px)?"', head)
+    if not wm or not hm:
+        return False
+    width = float(wm.group(1))
+    height = float(hm.group(1))
+    new_w = width + 2.0 * pad
+    new_h = height + 2.0 * pad
+    head = re.sub(r'width="[^"]*"', f'width="{new_w:g}px"', head, count=1)
+    head = re.sub(r'height="[^"]*"', f'height="{new_h:g}px"', head, count=1)
+    head = head.rstrip() + f' {SVG_FILTER_PAD_MARK}="1"'
+    tail_end = text.rfind("</svg>")
+    if tail_end < 0:
+        return False
+    body = text[end + 1:tail_end]
+    defs_at = body.find("<defs")
+    if defs_at >= 0:
+        content = body[:defs_at]
+        defs_part = body[defs_at:]
+    else:
+        content = body
+        defs_part = ""
+    new_body = (
+        f'<g transform="translate({pad:g},{pad:g})">'
+        + content
+        + "</g>\n"
+        + defs_part
+        + "\n"
+    )
+    try:
+        svg.write_text(head + ">" + new_body + "</svg>\n", encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def ensure_svg_dir_filter_padding(svg_root: Path) -> None:
+    """为一个缓存目录下所有带滤镜的帧 SVG 补齐滤镜边距（幂等，带标记文件）。"""
+    svg_root = Path(svg_root)
+    if not svg_root.is_dir():
+        return
+    marker = svg_root / "_filter_padded_v1"
+    if marker.is_file():
+        return
+    for path in svg_root.rglob("*.svg"):
+        if path.is_file():
+            ensure_svg_filter_padding(path)
+    try:
+        marker.write_text("1", encoding="utf-8")
+    except OSError:
+        pass
 
 
 @dataclass
@@ -1073,9 +1192,24 @@ def detect_magick() -> str:
 
 RESOURCE_BASE = "https://res.17roco.qq.com"
 ANGEL_CONFIG_URL = f"{RESOURCE_BASE}/conf/Angel.config"
+NPC_LIST_URL = f"{RESOURCE_BASE}/res/task2/sourceFile/publicNpcList.xml"
+VER_CONFIG_URL = f"{RESOURCE_BASE}/ver.config"
+NPC_SOURCE_STATIC = {
+    "res/task2/sourceFile/publicNpcList.xml",
+    "res/task2/sourceFile/920_SaveFile.xml",
+    "conf/Angel.config",
+}
+NPC_SOURCE_RES = (
+    re.compile(r"^res/scene/[^/]+/npc\.xml$"),
+    re.compile(r"^res/task2/scripts/[^/]+\.xml$"),
+)
 RESOURCE_USER_AGENT = "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.0)"
 PET_CATALOG_MAX_AGE = 7 * 24 * 3600
+CATALOG_CHECK_INTERVAL = 120
+CATALOG_AUTO_REFRESH_MS = 5 * 60 * 1000
 SPIRIT_DES_RE = re.compile(r"<SpiritDes\b([^>]*)/>", re.S)
+SKIN_DES_RE = re.compile(r"<spiritSkinDes\b([^>]*)/>", re.S)
+NPC_ITEM_RE = re.compile(r"<npcItem\b([^>]*)/>", re.S)
 XML_ATTR_RE = re.compile(r'([A-Za-z0-9_]+)="([^"]*)"')
 
 
@@ -1087,15 +1221,15 @@ def default_material_dir() -> str:
     return str(BASE_DIR / "素材下载")
 
 
-def resource_request(url: str) -> urllib.request.Request:
-    return urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": RESOURCE_USER_AGENT,
-            "Accept": "*/*",
-            "Cache-Control": "no-cache",
-        },
-    )
+def resource_request(url: str, extra_headers: dict | None = None) -> urllib.request.Request:
+    headers = {
+        "User-Agent": RESOURCE_USER_AGENT,
+        "Accept": "*/*",
+        "Cache-Control": "no-cache",
+    }
+    if extra_headers:
+        headers.update({k: v for k, v in extra_headers.items() if v})
+    return urllib.request.Request(url, headers=headers)
 
 
 def decompress_angel_config(raw: bytes) -> str:
@@ -1139,6 +1273,40 @@ def parse_pet_catalog(text: str) -> list[dict]:
     return pets
 
 
+def parse_skin_catalog(text: str) -> list[dict]:
+    """从 Angel.config 的 <spiritSkinDes> 中提取皮肤列表。
+
+    皮肤编号为 6 位：1 + 4 位宠物编号 + 1 位序号，资源文件名直接用皮肤编号
+    （如 129280-.swf / 129280-idle.swf / 129280-.png）。
+    """
+    skins: list[dict] = []
+    seen: set[str] = set()
+    for match in SKIN_DES_RE.finditer(text):
+        attrs = dict(XML_ATTR_RE.findall(match.group(1)))
+        sid = str(attrs.get("id") or "").strip()
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        pet_id = ""
+        seq = 0
+        if sid.isdigit() and len(sid) == 6 and sid.startswith("1"):
+            pet_id = sid[1:-1]
+            seq = int(sid[-1])
+        skins.append({
+            "id": sid,
+            "num": int(sid) if sid.isdigit() else 0,
+            "name": unescape(str(attrs.get("name") or "")),
+            "quality": str(attrs.get("quality") or ""),
+            "pet_id": pet_id,
+            "seq": seq,
+            "src": f"{sid}-.swf",
+            "previewSrc": f"{sid}-idle.swf",
+            "iconSrc": f"{sid}-.png",
+        })
+    skins.sort(key=lambda s: (s["num"], s["id"]))
+    return skins
+
+
 def local_angel_config_paths() -> list[Path]:
     paths = []
     appdata = os.environ.get("APPDATA")
@@ -1150,46 +1318,109 @@ def local_angel_config_paths() -> list[Path]:
     return paths
 
 
-def fetch_pet_catalog(cache_dir: Path, force: bool = False) -> tuple[list[dict], str]:
-    """读取/下载宠物列表，返回 (宠物列表, 来源说明)。依次尝试：
-    未过期 JSON 缓存 → 官方 Angel.config → 本机微端 AngelConfig.xml → 旧缓存。
+def load_cached_catalog(cache_dir: Path) -> tuple[list[dict], list[dict], dict] | None:
+    """同步读取本地缓存（宠物列表、皮肤列表、元数据），供界面秒开。"""
+    path = Path(cache_dir) / "angel_pets.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        pets = data.get("pets")
+        skins = data.get("skins")
+        if not isinstance(pets, list) or not pets:
+            return None
+        mtime = path.stat().st_mtime
+        meta = {
+            "mtime": mtime,
+            "lastModified": str(data.get("lastModified") or ""),
+            "etag": str(data.get("etag") or ""),
+            "checkedAt": float(data.get("checkedAt") or 0),
+        }
+        return pets, skins if isinstance(skins, list) else [], meta
+    except Exception:
+        return None
+
+
+def _save_catalog_cache(json_path: Path, pets: list[dict], skins: list[dict],
+                        last_modified: str = "", etag: str = "",
+                        checked_at: int | None = None) -> None:
+    payload = {
+        "saved": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "checkedAt": int(time.time()) if checked_at is None else int(checked_at),
+        "lastModified": last_modified,
+        "etag": etag,
+        "pets": pets,
+        "skins": skins,
+    }
+    json_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def fetch_pet_catalog(cache_dir: Path, force: bool = False,
+                      check_interval: int = CATALOG_CHECK_INTERVAL) -> tuple[list[dict], list[dict], str]:
+    """读取/自动爬取宠物与皮肤列表，返回 (宠物列表, 皮肤列表, 来源说明)。
+
+    每次调用都会在线检查一次官方 Angel.config（带 If-Modified-Since / ETag 条件请求，
+    未变化时服务端返回 304，不重复下载）；2 分钟内重复调用直接复用缓存。
+    官方在线失败时依次回退：本机微端 AngelConfig.xml → 旧缓存。
     """
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     json_path = cache_dir / "angel_pets.json"
+    cached = load_cached_catalog(cache_dir)
+    if cached:
+        c_pets, c_skins, c_meta = cached
+        if (not force and c_meta["checkedAt"]
+                and time.time() - c_meta["checkedAt"] < check_interval):
+            stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(c_meta["mtime"]))
+            return c_pets, c_skins, f"本地缓存（{stamp}）"
 
-    def load_json_cache() -> tuple[list[dict] | None, float]:
-        if not json_path.is_file():
-            return None, 0.0
-        try:
-            data = json.loads(json_path.read_text(encoding="utf-8"))
-            pets = data.get("pets") if isinstance(data, dict) else data
-            if isinstance(pets, list) and pets:
-                return pets, json_path.stat().st_mtime
-        except Exception:
-            pass
-        return None, 0.0
-
-    if not force:
-        cached, mtime = load_json_cache()
-        if cached and time.time() - mtime <= PET_CATALOG_MAX_AGE:
-            stamp = time.strftime("%Y-%m-%d", time.localtime(mtime))
-            return cached, f"本地缓存（{stamp}）"
+    conditional: dict[str, str] = {}
+    if cached:
+        if cached[2]["lastModified"]:
+            conditional["If-Modified-Since"] = cached[2]["lastModified"]
+        if cached[2]["etag"]:
+            conditional["If-None-Match"] = cached[2]["etag"]
 
     text = None
     source = ""
+    last_modified = ""
+    etag = ""
+    not_modified = False
     errors: list[str] = []
     try:
-        with urllib.request.urlopen(resource_request(ANGEL_CONFIG_URL), timeout=25) as resp:
+        with urllib.request.urlopen(
+            resource_request(ANGEL_CONFIG_URL, conditional), timeout=25
+        ) as resp:
             raw = resp.read()
+            last_modified = str(resp.headers.get("Last-Modified") or "")
+            etag = str(resp.headers.get("ETag") or "")
         text = decompress_angel_config(raw)
-        source = "官方配置"
+        source = "官方配置（自动更新）"
         try:
             (cache_dir / "Angel.config").write_bytes(raw)
         except OSError:
             pass
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304 and cached:
+            not_modified = True
+        else:
+            errors.append(f"在线获取失败：{exc}")
     except Exception as exc:
         errors.append(f"在线获取失败：{exc}")
+
+    if not_modified and cached:
+        c_pets, c_skins, c_meta = cached
+        try:
+            _save_catalog_cache(
+                json_path, c_pets, c_skins,
+                c_meta["lastModified"], c_meta["etag"], int(time.time()),
+            )
+        except OSError:
+            pass
+        stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(c_meta["mtime"]))
+        return c_pets, c_skins, f"官方配置（已是最新，{stamp}）"
 
     if text is None:
         for candidate in local_angel_config_paths():
@@ -1201,10 +1432,10 @@ def fetch_pet_catalog(cache_dir: Path, force: bool = False) -> tuple[list[dict],
             except Exception as exc:
                 errors.append(f"读取 {candidate} 失败：{exc}")
 
-    old_cached, old_mtime = load_json_cache()
-    if text is None and old_cached:
-        stamp = time.strftime("%Y-%m-%d", time.localtime(old_mtime))
-        return old_cached, f"旧缓存（{stamp}）"
+    if text is None and cached:
+        c_pets, c_skins, c_meta = cached
+        stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(c_meta["mtime"]))
+        return c_pets, c_skins, f"旧缓存（{stamp}，离线）"
 
     if text is None:
         raise RuntimeError("；".join(errors) or "无法获取宠物列表")
@@ -1212,17 +1443,353 @@ def fetch_pet_catalog(cache_dir: Path, force: bool = False) -> tuple[list[dict],
     pets = parse_pet_catalog(text)
     if not pets:
         raise RuntimeError("已获取配置，但没有解析到宠物数据")
+    skins = parse_skin_catalog(text)
     try:
-        json_path.write_text(
-            json.dumps(
-                {"saved": time.strftime("%Y-%m-%d %H:%M:%S"), "pets": pets},
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
+        _save_catalog_cache(json_path, pets, skins, last_modified, etag)
+    except OSError:
+        pass
+    return pets, skins, source
+
+
+# -- NPC 列表（publicNpcList + 场景 npc.xml + 任务脚本，自动爬取并缓存） ----
+
+NPC_TAG_RE = re.compile(r"<(\w+)\b([^>]*)>", re.S)
+NPC_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+NPC_PARSER_VERSION = 2
+
+
+def is_npc_source_path(path: str) -> bool:
+    if path in NPC_SOURCE_STATIC:
+        return True
+    return any(rx.match(path) for rx in NPC_SOURCE_RES)
+
+
+def parse_ver_config(raw: bytes) -> tuple[dict[str, str], list[str]]:
+    """解析官方 ver.config（zip → ver.xml）。
+
+    返回 (NPC 相关 XML 的 path → version, res/npc/<id>/ 资源里出现的全部 NPC 编号)。
+    """
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            name = "ver.xml" if "ver.xml" in zf.namelist() else zf.namelist()[0]
+            text = zf.read(name).decode("utf-8", "replace")
+    except zipfile.BadZipFile:
+        text = raw.decode("utf-8", "replace")
+    result: dict[str, str] = {}
+    for match in re.finditer(r'<file\s+path="([^"]+)"\s+version="([^"]*)"', text):
+        path, ver = match.group(1), match.group(2)
+        if is_npc_source_path(path):
+            result[path] = ver
+    res_ids = sorted({
+        m.group(1) for m in re.finditer(r'res/npc/(\d+)/', text)
+        if _valid_npc_id(m.group(1))
+    })
+    return result, res_ids
+
+
+def _valid_npc_id(nid: str) -> bool:
+    return nid.isdigit() and len(nid) >= 6
+
+
+def _normalize_npc_name(name: str) -> str:
+    value = str(name or "").strip()
+    return "" if value.lower() in ("null", "none") else value
+
+
+def _valid_npc_name(name: str) -> bool:
+    return bool(_normalize_npc_name(name))
+
+
+def extract_npc_pairs(text: str) -> list[list[str]]:
+    """从一个配置/脚本 XML 中提取 [npcID, name, remark] 去重列表。
+
+    无名 NPC（name=""）也保留，name 为空字符串，后续界面显示为「未命名」。
+    """
+    text = NPC_COMMENT_RE.sub("", text)
+    pairs: dict[tuple[str, str], str] = {}
+    for match in re.finditer(r"<npcItem\b([^>]*)/>", text):
+        attrs = dict(XML_ATTR_RE.findall(match.group(1)))
+        nid = str(attrs.get("id") or "").strip()
+        name = _normalize_npc_name(unescape(str(attrs.get("name") or "")))
+        remark = unescape(str(attrs.get("remark") or "")).strip()
+        if _valid_npc_id(nid):
+            pairs.setdefault((nid, name), remark)
+    for match in NPC_TAG_RE.finditer(text):
+        attrs = dict(XML_ATTR_RE.findall(match.group(2)))
+        nid = str(
+            attrs.get("npcID") or attrs.get("npcId") or attrs.get("npcid") or ""
+        ).strip()
+        if not _valid_npc_id(nid):
+            continue
+        raw_name = attrs.get("npcName")
+        if raw_name is None:
+            raw_name = attrs.get("name") or ""
+        name = _normalize_npc_name(unescape(str(raw_name)))
+        pairs.setdefault((nid, name), "")
+    return [[nid, name, remark] for (nid, name), remark in pairs.items()]
+
+
+def _merge_npc_votes(votes: dict[str, dict[str, int]],
+                     remarks: dict[str, str]) -> list[dict]:
+    npcs: list[dict] = []
+    for nid, names in votes.items():
+        nonempty = {n: c for n, c in names.items() if n}
+        if nonempty:
+            best = max(nonempty.items(), key=lambda kv: (kv[1], kv[0]))[0]
+        else:
+            best = ""
+        npcs.append({
+            "id": nid,
+            "num": int(nid),
+            "name": best,
+            "remark": remarks.get(nid, ""),
+        })
+    npcs.sort(key=lambda n: (n["num"], n["id"]))
+    return npcs
+
+
+def parse_npc_catalog(text: str) -> list[dict]:
+    """兼容旧接口：从单个 publicNpcList.xml 提取 NPC 列表。"""
+    votes: dict[str, dict[str, int]] = {}
+    remarks: dict[str, str] = {}
+    for nid, name, remark in extract_npc_pairs(text):
+        votes.setdefault(nid, {})
+        votes[nid][name] = votes[nid].get(name, 0) + 1
+        if remark:
+            remarks.setdefault(nid, remark)
+    return _merge_npc_votes(votes, remarks)
+
+
+def load_cached_npc_catalog(cache_dir: Path) -> tuple[list[dict], dict] | None:
+    """同步读取 NPC 缓存（npc_list.json），供界面秒开。"""
+    path = Path(cache_dir) / "npc_list.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        npcs = data.get("npcs")
+        if not isinstance(npcs, list) or not npcs:
+            return None
+        sources = data.get("sources")
+        ver_paths = data.get("verPaths")
+        res_npc_ids = data.get("resNpcIds")
+        mtime = path.stat().st_mtime
+        meta = {
+            "mtime": mtime,
+            "lastModified": str(data.get("lastModified") or ""),
+            "etag": str(data.get("etag") or ""),
+            "checkedAt": float(data.get("checkedAt") or 0),
+            "sources": sources if isinstance(sources, dict) else {},
+            "verPaths": ver_paths if isinstance(ver_paths, dict) else {},
+            "resNpcIds": res_npc_ids if isinstance(res_npc_ids, list) else None,
+            "parser": int(data.get("parser") or 0),
+        }
+        return npcs, meta
+    except Exception:
+        return None
+
+
+def _save_npc_cache(json_path: Path, npcs: list[dict],
+                    last_modified: str = "", etag: str = "",
+                    checked_at: int | None = None,
+                    sources: dict | None = None,
+                    ver_paths: dict | None = None,
+                    res_npc_ids: list[str] | None = None) -> None:
+    payload = {
+        "saved": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "checkedAt": int(time.time()) if checked_at is None else int(checked_at),
+        "lastModified": last_modified,
+        "etag": etag,
+        "parser": NPC_PARSER_VERSION,
+        "verPaths": ver_paths or {},
+        "resNpcIds": res_npc_ids or [],
+        "sources": sources or {},
+        "npcs": npcs,
+    }
+    json_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def fetch_npc_catalog(cache_dir: Path, force: bool = False,
+                      check_interval: int = CATALOG_CHECK_INTERVAL) -> tuple[list[dict], str]:
+    """自动爬取完整 NPC 列表，返回 (NPC 列表, 来源说明)。
+
+    数据来源（全部为官方 CDN 上 ver.config 登记的 XML）：
+      - res/task2/sourceFile/publicNpcList.xml（公共 NPC 列表）
+      - res/scene/*/npc.xml（各场景 NPC）
+      - res/task2/scripts/*.xml（任务脚本里的 npcID / npcName 对话）
+      - res/task2/sourceFile/920_SaveFile.xml
+      - conf/Angel.config（NPC 对话 npcID / npcName）
+    先条件请求 ver.config（304 则直接用缓存），再按 ver.xml 的 version 增量下载
+    有变化的文件；解析结果和每个来源文件的版本一起缓存到 cache/npc_list.json。
+    """
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    json_path = cache_dir / "npc_list.json"
+    cached = load_cached_npc_catalog(cache_dir)
+    if cached:
+        c_npcs, c_meta = cached
+        if (not force and c_meta["checkedAt"]
+                and time.time() - c_meta["checkedAt"] < check_interval):
+            stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(c_meta["mtime"]))
+            return c_npcs, f"本地缓存（{stamp}）"
+
+    conditional: dict[str, str] = {}
+    if (cached and cached[1].get("verPaths")
+            and cached[1].get("resNpcIds") is not None
+            and cached[1].get("parser") == NPC_PARSER_VERSION):
+        if cached[1]["lastModified"]:
+            conditional["If-Modified-Since"] = cached[1]["lastModified"]
+        if cached[1]["etag"]:
+            conditional["If-None-Match"] = cached[1]["etag"]
+
+    raw = None
+    last_modified = ""
+    etag = ""
+    not_modified = False
+    errors: list[str] = []
+    try:
+        with urllib.request.urlopen(
+            resource_request(VER_CONFIG_URL, conditional), timeout=30
+        ) as resp:
+            raw = resp.read()
+            last_modified = str(resp.headers.get("Last-Modified") or "")
+            etag = str(resp.headers.get("ETag") or "")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304 and cached:
+            not_modified = True
+        else:
+            errors.append(f"在线获取失败：{exc}")
+    except Exception as exc:
+        errors.append(f"在线获取失败：{exc}")
+
+    relevant: dict[str, str] = {}
+    res_npc_ids: list[str] | None = None
+    if not_modified and cached:
+        c_npcs, c_meta = cached
+        relevant = c_meta.get("verPaths") or {}
+        res_npc_ids = c_meta.get("resNpcIds") or []
+        last_modified = c_meta["lastModified"]
+        etag = c_meta["etag"]
+        old_sources = c_meta.get("sources") or {}
+        complete = bool(relevant) and all(
+            path in old_sources
+            and str(old_sources[path].get("version")) == str(ver)
+            and isinstance(old_sources[path].get("pairs"), list)
+            for path, ver in relevant.items()
+        )
+        if complete:
+            try:
+                _save_npc_cache(
+                    json_path, c_npcs, last_modified, etag, int(time.time()),
+                    old_sources, relevant, res_npc_ids,
+                )
+            except OSError:
+                pass
+            stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(c_meta["mtime"]))
+            return c_npcs, f"官方 NPC 列表（已是最新，{stamp}）"
+        # 代码升级新增了 NPC 来源文件，继续走增量下载补齐
+    elif raw is None:
+        if cached:
+            c_npcs, c_meta = cached
+            stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(c_meta["mtime"]))
+            return c_npcs, f"旧缓存（{stamp}，离线）"
+        raise RuntimeError("；".join(errors) or "无法获取 NPC 列表")
+    else:
+        relevant, res_npc_ids = parse_ver_config(raw)
+        if not relevant:
+            errors.append("ver.config 中没有找到 NPC 列表文件")
+
+    old_sources = (
+        (cached[1].get("sources") if cached else {})
+        if cached and cached[1].get("parser") == NPC_PARSER_VERSION
+        else {}
+    ) or {}
+    new_sources: dict[str, dict] = {}
+    to_fetch: list[tuple[str, str]] = []
+    for path, ver in relevant.items():
+        old = old_sources.get(path)
+        if (old and str(old.get("version")) == str(ver)
+                and isinstance(old.get("pairs"), list)):
+            new_sources[path] = old
+        else:
+            to_fetch.append((path, ver))
+
+    fetch_errors: list[str] = []
+
+    def fetch_one(item: tuple[str, str]):
+        path, ver = item
+        last_err = None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(
+                    resource_request(f"{RESOURCE_BASE}/{path}"), timeout=30
+                ) as resp:
+                    raw_bytes = resp.read()
+                if path == "conf/Angel.config":
+                    text = decompress_angel_config(raw_bytes)
+                else:
+                    text = raw_bytes.decode("utf-8", "replace")
+                return path, ver, extract_npc_pairs(text), None
+            except Exception as exc:
+                last_err = exc
+                time.sleep(0.4 * (attempt + 1))
+        return path, ver, None, str(last_err)
+
+    if to_fetch:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for path, ver, pairs, err in ex.map(fetch_one, to_fetch):
+                if pairs is not None:
+                    new_sources[path] = {"version": str(ver), "pairs": pairs}
+                else:
+                    fetch_errors.append(f"{path}: {err}")
+                    old = old_sources.get(path)
+                    if old and isinstance(old.get("pairs"), list):
+                        new_sources[path] = old
+
+    votes: dict[str, dict[str, int]] = {}
+    remarks: dict[str, str] = {}
+    for src in new_sources.values():
+        for item in src.get("pairs", []):
+            if not isinstance(item, list) or len(item) < 2:
+                continue
+            nid, name = str(item[0]), _normalize_npc_name(str(item[1]))
+            if not _valid_npc_id(nid):
+                continue
+            remark = str(item[2]) if len(item) > 2 else ""
+            votes.setdefault(nid, {})
+            if name:
+                votes[nid][name] = votes[nid].get(name, 0) + 1
+            if remark and nid not in remarks:
+                remarks[nid] = remark
+    # res/npc/<id>/ 资源目录里存在的编号也全部收录（无名显示为未命名）
+    for rid in (res_npc_ids or []):
+        if _valid_npc_id(rid):
+            votes.setdefault(rid, {})
+    npcs = _merge_npc_votes(votes, remarks)
+
+    if not npcs:
+        if cached:
+            c_npcs, c_meta = cached
+            stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(c_meta["mtime"]))
+            return c_npcs, f"旧缓存（{stamp}，离线）"
+        raise RuntimeError("；".join(errors + fetch_errors) or "没有解析到 NPC 数据")
+
+    try:
+        _save_npc_cache(
+            json_path, npcs, last_modified, etag, int(time.time()),
+            new_sources, relevant, res_npc_ids,
         )
     except OSError:
         pass
-    return pets, source
+    source = (
+        f"官方 NPC 列表（{len(npcs)} 个，来源 {len(new_sources)} 个文件，"
+        f"本次更新 {len(to_fetch)} 个）"
+    )
+    if fetch_errors:
+        source += f"，{len(fetch_errors)} 个失败"
+    return npcs, source
 
 
 @dataclass
@@ -1627,18 +2194,40 @@ class Toolchain:
                 "-framerate", f"{fps_value:.4f}",
                 "-i", str(work / "f%05d.png"),
             ]
-            if size and size[0] > 0 and size[1] > 0:
-                cmd += ["-vf", f"scale={size[0]}:{size[1]}:flags=lanczos"]
+            # RGB → YUV 转换使用精确舍入和 BT.709 矩阵，避免 MOV 颜色发灰/偏暗
+            vf = None
             if codec == "qtrle":
-                cmd += ["-c:v", "qtrle", "-pix_fmt", "argb"]
+                if size and size[0] > 0 and size[1] > 0:
+                    vf = f"scale={size[0]}:{size[1]}:flags=lanczos"
+            else:
+                if size and size[0] > 0 and size[1] > 0:
+                    vf = (
+                        f"scale={size[0]}:{size[1]}:flags=lanczos:"
+                        "out_color_matrix=bt709:out_range=tv"
+                    )
+                else:
+                    vf = "scale=out_color_matrix=bt709:out_range=tv"
+            if vf:
+                cmd += ["-vf", vf]
+            if codec != "qtrle":
+                cmd += ["-sws_flags", "accurate_rnd+full_chroma_int"]
+            if codec == "qtrle":
+                cmd += ["-c:v", "qtrle", "-pix_fmt", "argb",
+                        "-colorspace", "bt709", "-color_primaries", "bt709",
+                        "-color_trc", "bt709"]
             elif codec == "h264":
                 cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p",
-                        "-crf", "18", "-preset", "medium"]
+                        "-crf", "12", "-preset", "slow", "-tune", "animation",
+                        "-colorspace", "bt709", "-color_primaries", "bt709",
+                        "-color_trc", "bt709", "-color_range", "tv"]
             else:
                 cmd += ["-c:v", "prores_ks", "-profile:v", "4444",
                         "-pix_fmt", "yuva444p10le", "-vendor", "apl0",
-                        "-bits_per_mb", str(max(800, int(bits_per_mb)))]
-            cmd += ["-an", str(out_mov)]
+                        "-alpha_bits", "16",
+                        "-bits_per_mb", str(max(800, int(bits_per_mb))),
+                        "-colorspace", "bt709", "-color_primaries", "bt709",
+                        "-color_trc", "bt709"]
+            cmd += ["-an", "-movflags", "+faststart", str(out_mov)]
 
             code, lines = self.run_command(
                 cmd,
@@ -2189,6 +2778,119 @@ def cn_animation_name(label: str) -> str:
     return base
 
 
+SWF_DUMP_LINE_RE = re.compile(r"^([0-9a-f]+):( +)(\d+)\.\s+(\w+)(.*)$")
+SWF_PLACE_RE = re.compile(r"chid:\s*(\d+)")
+SWF_LABEL_RE = re.compile(r'name:\s*"([^"]*)"')
+
+
+def parse_swf_animation_dump(text: str) -> dict:
+    """从 ffdec -dumpSWF 的输出里读取各 DefineSprite 的帧标签与状态切换。
+
+    宠物/皮肤战斗 SWF 通常有一个主容器 Sprite，用帧标签（IDLE/ATTACK/APPEAR...）
+    在不同子动画之间切换；真正的动画是标签下放置的子 Sprite。这里返回
+    容器列表和「子 Sprite → 状态标签」别名映射，供动画列表正确命名并隐藏容器。
+    """
+    sprites: dict[int, dict] = {}
+    cur: int | None = None
+    cur_label: str | None = None
+    for line in text.splitlines():
+        match = SWF_DUMP_LINE_RE.match(line)
+        if not match:
+            continue
+        spaces = len(match.group(2))
+        idx_digits = len(match.group(3))
+        tag = match.group(4)
+        rest = match.group(5)
+        # FFDec: top-level tag 的缩进是 (5 - 索引位数) 个空格，嵌套 tag 再多 2 个
+        nested = spaces >= (5 - idx_digits) + 2
+        if tag == "DefineSprite" and not nested:
+            cm = SWF_PLACE_RE.search(rest)
+            cur = int(cm.group(1)) if cm else None
+            if cur is not None:
+                sprites[cur] = {"labels": [], "states": {}}
+                cur_label = None
+            continue
+        if cur is None:
+            continue
+        if not nested:
+            if tag not in (
+                "FrameLabel", "PlaceObject2", "PlaceObject3", "PlaceObject",
+                "RemoveObject2", "ShowFrame", "DoABC", "DoABC2", "SymbolClass",
+            ):
+                cur = None
+                cur_label = None
+            continue
+        if tag == "FrameLabel":
+            lm = SWF_LABEL_RE.search(rest)
+            cur_label = lm.group(1) if lm else ""
+            if cur_label and cur_label not in sprites[cur]["labels"]:
+                sprites[cur]["labels"].append(cur_label)
+        elif tag in ("PlaceObject2", "PlaceObject3", "PlaceObject"):
+            pm = SWF_PLACE_RE.search(rest)
+            if pm and cur_label:
+                sprites[cur]["states"].setdefault(cur_label, int(pm.group(1)))
+
+    containers: list[int] = []
+    aliases: dict[str, str] = {}
+    for sid, info in sprites.items():
+        states = info["states"]
+        children = {v for v in states.values() if v != sid}
+        if len(states) >= 2 and len(children) >= 2:
+            containers.append(sid)
+            for label, child in states.items():
+                if label and child != sid:
+                    aliases.setdefault(str(child), label)
+    return {"containers": sorted(containers), "aliases": aliases}
+
+
+def load_swf_animation_meta(swf: Path, cache_dir: Path) -> dict:
+    """读取/生成缓存的 SWF 动画标签映射（按 SWF 大小+mtime 失效）。"""
+    empty = {"containers": [], "aliases": {}}
+    swf = Path(swf)
+    cache_dir = Path(cache_dir)
+    if swf.suffix.lower() != ".swf" or not swf.is_file():
+        return empty
+    meta_path = cache_dir / "anim_labels.json"
+    try:
+        stat = swf.stat()
+        if meta_path.is_file():
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+            if (int(data.get("size", -1)) == stat.st_size
+                    and int(data.get("mtime_ns", -1)) == stat.st_mtime_ns):
+                return {
+                    "containers": data.get("containers") or [],
+                    "aliases": data.get("aliases") or {},
+                }
+    except Exception:
+        pass
+    ffdec = detect_ffdec()
+    if not ffdec:
+        return empty
+    try:
+        proc = subprocess.run(
+            [ffdec, "-dumpSWF", str(swf)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=180, creationflags=creation_flags(),
+        )
+        text = proc.stdout.decode("utf-8", "replace")
+        if not text.strip():
+            return empty
+        data = parse_swf_animation_dump(text)
+        payload = {
+            "size": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+            "containers": data["containers"],
+            "aliases": data["aliases"],
+        }
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        meta_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8",
+        )
+        return {"containers": data["containers"], "aliases": data["aliases"]}
+    except Exception:
+        return empty
+
+
 @dataclass
 class SpriteAnimation:
     sprite_id: int
@@ -2215,11 +2917,14 @@ class SpriteAnimation:
         return safe_name(base, 50)
 
     @classmethod
-    def scan(cls, svg_root: Path) -> list["SpriteAnimation"]:
+    def scan(cls, svg_root: Path, aliases: dict | None = None,
+             skip_ids: set | None = None) -> list["SpriteAnimation"]:
         animations: list[SpriteAnimation] = []
         svg_root = Path(svg_root)
         if not svg_root.is_dir():
             return animations
+        aliases = aliases or {}
+        skip = {int(x) for x in (skip_ids or set())}
         for child in sorted(svg_root.iterdir(), key=lambda p: p.name.lower()):
             if not child.is_dir():
                 continue
@@ -2227,7 +2932,11 @@ class SpriteAnimation:
             if not match:
                 continue
             sprite_id = int(match.group(1))
-            label = (match.group(2) or "").strip()
+            if sprite_id in skip:
+                continue
+            folder_label = (match.group(2) or "").strip()
+            label = (aliases.get(str(sprite_id)) or aliases.get(sprite_id)
+                     or folder_label)
             frames = sorted(
                 (p for p in child.iterdir() if p.is_file() and p.suffix.lower() == ".svg"),
                 key=frame_sort_key,
@@ -2235,7 +2944,7 @@ class SpriteAnimation:
             if not frames:
                 continue
             priority = -1 if sprite_id == 0 and len(frames) > 1 else 0
-            animations.append(cls(sprite_id, label, child, frames, priority))
+            animations.append(cls(sprite_id, str(label), child, frames, priority))
         return animations
 
     @staticmethod
@@ -2249,14 +2958,16 @@ class SpriteAnimation:
         label = anim.label.lower()
         if "spirit" in label:
             rank = 0
-        elif any(k in label for k in ("appear", "stand", "idle", "wait", "normal", "walk")):
+        elif any(k in label for k in ("idle", "standby", "stand", "wait", "normal", "stb")):
             rank = 1
-        elif "attack" in label:
+        elif "appear" in label:
             rank = 2
-        elif anim.label:
+        elif "attack" in label:
             rank = 3
-        else:
+        elif anim.label:
             rank = 4
+        else:
+            rank = 5
         return (anim.priority, rank, -len(anim.frames), label)
 
 
@@ -2264,7 +2975,7 @@ def playback_cache_dir(anim: SpriteAnimation, cache_root: Path, long_edge: int =
     """播放缓存目录；MOV 导出复用它里面的内容裁剪框。"""
     stat = anim.path.stat()
     key = hashlib.md5(
-        f"v3|{anim.path}|{stat.st_mtime_ns}|{len(anim.frames)}|{long_edge}".encode("utf-8")
+        f"v4|{anim.path}|{stat.st_mtime_ns}|{len(anim.frames)}|{long_edge}".encode("utf-8")
     ).hexdigest()[:12]
     return Path(cache_root) / "playback" / key
 
@@ -2274,7 +2985,7 @@ def uniform_crop_cache_path(anim: SpriteAnimation, cache_root: Path,
                             work_px: int = 200) -> Path:
     stat = anim.path.stat()
     key = hashlib.md5(
-        f"v1|{anim.path}|{stat.st_mtime_ns}|{len(anim.frames)}|"
+        f"v2|{anim.path}|{stat.st_mtime_ns}|{len(anim.frames)}|"
         f"{margin}|{work_px}".encode("utf-8")
     ).hexdigest()[:12]
     return Path(cache_root) / "uniform" / f"{key}.json"
@@ -2360,10 +3071,22 @@ def compute_uniform_crop(anim: SpriteAnimation, tool: Toolchain,
         x2 = max(b[2] for b in boxes)
         y2 = max(b[3] for b in boxes)
         m = margin * max(x2 - x1, y2 - y1)
-        bx = max(0.0, x1 - m)
-        by = max(0.0, y1 - m)
-        bx2 = min(float(canvas_w), x2 + m)
-        by2 = min(float(canvas_h), y2 + m)
+        # 带滤镜的帧已被补过透明边距；把模糊/发光可能延伸的范围也算进裁剪框
+        filter_pad = 0.0
+        for frame in anim.frames:
+            try:
+                filter_pad = max(
+                    filter_pad,
+                    svg_filter_padding(frame.read_text(encoding="utf-8", errors="ignore")),
+                )
+            except OSError:
+                pass
+            if filter_pad >= 256.0:
+                break
+        bx = max(0.0, x1 - m - filter_pad)
+        by = max(0.0, y1 - m - filter_pad)
+        bx2 = min(float(canvas_w), x2 + m + filter_pad)
+        by2 = min(float(canvas_h), y2 + m + filter_pad)
         bw = max(1, int(round(bx2 - bx)))
         bh = max(1, int(round(by2 - by)))
         bx = max(0, min(canvas_w - bw, int(round(bx))))
@@ -2442,7 +3165,16 @@ class SwfJob:
             return False
 
     def scan(self) -> list[SpriteAnimation]:
-        self.animations = SpriteAnimation.scan(self.svg_dir)
+        try:
+            ensure_svg_dir_filter_padding(self.svg_dir)
+        except Exception:
+            pass
+        meta = load_swf_animation_meta(self.path, self.cache_dir)
+        self.animations = SpriteAnimation.scan(
+            self.svg_dir,
+            aliases=meta.get("aliases") or {},
+            skip_ids=set(meta.get("containers") or []),
+        )
         return self.animations
 
     def save_meta(self) -> None:
@@ -3616,7 +4348,7 @@ class PlaybackFitWorker(threading.Thread):
             return
         stat = self.anim.path.stat()
         key = hashlib.md5(
-            f"v1|{self.anim.path}|{stat.st_mtime_ns}|{len(self.paths)}|"
+            f"v2|{self.anim.path}|{stat.st_mtime_ns}|{len(self.paths)}|"
             f"{self.target_w}x{self.target_h}".encode("utf-8")
         ).hexdigest()[:12]
         out_dir = self.cache_root / "playback_fit" / key
@@ -4424,6 +5156,192 @@ class App(tk.Tk):
         self.refresh_queue_summary()
         self._update_favorites_button()
         self._update_favorite_button()
+        self._dropped_paths: list[list[str]] = []
+        self._drop_lock = threading.Lock()
+        self._setup_drag_drop()
+        self.after(150, self._poll_dropped_paths)
+
+    # -- 拖拽导入 -----------------------------------------------------
+
+    def _setup_drag_drop(self) -> None:
+        if sys.platform != "win32":
+            return
+        try:
+            self.update_idletasks()
+            user32 = ctypes.windll.user32
+            shell32 = ctypes.windll.shell32
+            hwnd = None
+            try:
+                frame = self.wm_frame()
+                if frame:
+                    hwnd = int(frame, 16)
+            except Exception:
+                hwnd = None
+            if not hwnd:
+                hwnd = user32.GetParent(self.winfo_id()) or self.winfo_id()
+            if not hwnd:
+                return
+            shell32.DragAcceptFiles(ctypes.c_void_p(hwnd), True)
+            # 以管理员身份运行时允许拖放消息通过 UIPI
+            for msg_id in (0x0233, 0x0049):
+                try:
+                    user32.ChangeWindowMessageFilterEx(
+                        ctypes.c_void_p(hwnd), msg_id, 1, None
+                    )
+                except Exception:
+                    pass
+            WNDPROC = ctypes.WINFUNCTYPE(
+                ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint,
+                ctypes.c_size_t, ctypes.c_ssize_t,
+            )
+            user32.CallWindowProcW.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint,
+                ctypes.c_size_t, ctypes.c_ssize_t,
+            ]
+            user32.CallWindowProcW.restype = ctypes.c_ssize_t
+            if ctypes.sizeof(ctypes.c_void_p) >= 8:
+                getter = user32.GetWindowLongPtrW
+                setter = user32.SetWindowLongPtrW
+            else:
+                getter = user32.GetWindowLongW
+                setter = user32.SetWindowLongW
+            getter.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            getter.restype = ctypes.c_void_p
+            setter.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+            setter.restype = ctypes.c_void_p
+            old_proc = getter(ctypes.c_void_p(hwnd), -4)
+            if not old_proc:
+                return
+
+            def _wndproc(h, msg, wparam, lparam):
+                if msg == 0x0233:  # WM_DROPFILES
+                    try:
+                        self._handle_drop_files(wparam)
+                    except Exception:
+                        pass
+                    return 0
+                return user32.CallWindowProcW(
+                    ctypes.c_void_p(old_proc), ctypes.c_void_p(h),
+                    msg, wparam, lparam,
+                )
+
+            self._drag_wndproc = WNDPROC(_wndproc)
+            self._drag_old_proc = old_proc
+            self._drag_hwnd = hwnd
+            setter(ctypes.c_void_p(hwnd), -4,
+                   ctypes.cast(self._drag_wndproc, ctypes.c_void_p))
+        except Exception:
+            pass
+
+    def _handle_drop_files(self, hdrop) -> None:
+        if not hdrop:
+            return
+        shell32 = ctypes.windll.shell32
+        shell32.DragQueryFileW.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_uint,
+        ]
+        shell32.DragQueryFileW.restype = ctypes.c_uint
+        shell32.DragFinish.argtypes = [ctypes.c_void_p]
+        paths: list[str] = []
+        try:
+            count = shell32.DragQueryFileW(
+                ctypes.c_void_p(hdrop), 0xFFFFFFFF, None, 0
+            )
+            for index in range(min(int(count), 2000)):
+                length = shell32.DragQueryFileW(
+                    ctypes.c_void_p(hdrop), index, None, 0
+                )
+                if length <= 0:
+                    continue
+                buf = ctypes.create_unicode_buffer(length + 1)
+                shell32.DragQueryFileW(
+                    ctypes.c_void_p(hdrop), index, buf, length + 1
+                )
+                if buf.value:
+                    paths.append(buf.value)
+        finally:
+            shell32.DragFinish(ctypes.c_void_p(hdrop))
+        if paths:
+            with self._drop_lock:
+                self._dropped_paths.append(paths)
+
+    def _poll_dropped_paths(self) -> None:
+        try:
+            if not self.winfo_exists():
+                return
+        except Exception:
+            return
+        pending: list[list[str]] = []
+        with self._drop_lock:
+            if self._dropped_paths:
+                pending = self._dropped_paths[:]
+                self._dropped_paths.clear()
+        for paths in pending:
+            try:
+                self.import_dropped_paths(paths)
+            except Exception:
+                pass
+        try:
+            self.after(150, self._poll_dropped_paths)
+        except Exception:
+            pass
+
+    def import_dropped_paths(self, paths: list[str]) -> None:
+        if self.busy:
+            self.log("正在处理任务，拖入的文件暂未导入，请完成后再拖一次")
+            self.status_var.set("正在处理任务，暂时无法导入拖入的文件")
+            return
+        files: list[Path] = []
+        for raw in paths:
+            p = Path(raw)
+            try:
+                if p.is_dir():
+                    if p.suffix.lower() == ".xfl" and (p / "DOMDocument.xml").is_file():
+                        files.append(p.resolve())
+                        continue
+                    for q in p.rglob("*"):
+                        try:
+                            if q.is_file() and q.suffix.lower() in (".swf", ".fla"):
+                                files.append(q.resolve())
+                            elif (q.is_dir() and q.suffix.lower() == ".xfl"
+                                  and (q / "DOMDocument.xml").is_file()):
+                                files.append(q.resolve())
+                        except OSError:
+                            continue
+                elif p.is_file() and p.suffix.lower() in (".swf", ".fla"):
+                    files.append(p.resolve())
+            except OSError:
+                continue
+        unique: list[Path] = []
+        seen: set[str] = set()
+        for f in files:
+            key = str(f)
+            if key not in seen:
+                seen.add(key)
+                unique.append(f)
+        if not unique:
+            self.log("拖入的内容里没有 SWF / FLA / XFL")
+            self.status_var.set("拖入的内容里没有 SWF / FLA / XFL")
+            return
+        added: list[Path] = []
+        for f in unique:
+            if str(f) in self.jobs:
+                continue
+            self.add_job(f)
+            added.append(f)
+        if added:
+            self.log(f"拖拽导入 {len(added)} 个 SWF / FLA / XFL")
+            self.refresh_queue_summary()
+            try:
+                first = str(added[0])
+                self.queue_tree.selection_set(first)
+                self.queue_tree.focus(first)
+                self.queue_tree.see(first)
+            except Exception:
+                pass
+        else:
+            self.log("拖入的文件已经在队列中")
+            self.status_var.set("拖入的文件已经在队列中")
 
     # -- 基础 ---------------------------------------------------------
 
@@ -4682,7 +5600,7 @@ class App(tk.Tk):
         self._on_output_mode_change()
 
     def _build_queue_pane(self, parent) -> None:
-        frame = ttk.LabelFrame(parent, text="1. SWF / FLA 队列", padding=6)
+        frame = ttk.LabelFrame(parent, text="1. SWF / FLA 队列（可拖拽导入）", padding=6)
         frame.pack(fill="both", expand=True)
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
@@ -4710,6 +5628,7 @@ class App(tk.Tk):
         ysb.grid(row=0, column=1, sticky="ns")
         self.queue_tree.configure(yscrollcommand=ysb.set)
         self.queue_tree.bind("<Double-1>", self._on_queue_double_click)
+        self.queue_tree.bind("<<TreeviewSelect>>", self._on_queue_select)
 
         summary = ttk.Frame(frame)
         summary.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
@@ -4842,7 +5761,7 @@ class App(tk.Tk):
         quick_button("复制帧", self.copy_current_frame)
         quick_button("PS 打开", self.open_current_in_photoshop, 6)
 
-        self.preview_view.set_message("选择一个 SWF / FLA，双击队列行加载动画")
+        self.preview_view.set_message("单击已解包行预览，未解包时双击解析")
 
         self.frame_info_var = tk.StringVar(value="—")
         ttk.Label(frame, textvariable=self.frame_info_var).grid(
@@ -5118,7 +6037,7 @@ class App(tk.Tk):
         self.anim_count_var.set("未加载文件")
         self.frame_info_var.set("—")
         self.estimate_var.set("预计尺寸：—")
-        self.preview_view.set_message("选择一个 SWF / FLA，双击队列行加载动画")
+        self.preview_view.set_message("单击已解包行预览，未解包时双击解析")
         self.preview_photo = None
         self.range_enabled_var.set(False)
         self.range_start_var.set(1)
@@ -5127,6 +6046,20 @@ class App(tk.Tk):
         self._update_output_hint()
         self.refresh_queue_summary()
         self.log("已清空队列（缓存文件仍保留）")
+
+    def _on_queue_select(self, _event=None) -> None:
+        if self.busy:
+            return
+        selection = self.queue_tree.selection()
+        if not selection:
+            return
+        job = self.jobs.get(selection[0])
+        if job is None or job is self.current_job:
+            return
+        if job.animations or job.is_cached():
+            self.load_job(job)
+        else:
+            self.status_var.set(f"{job.path.name} 尚未解包，双击解析并预览")
 
     def _on_queue_double_click(self, _event=None) -> None:
         selection = self.queue_tree.selection()
@@ -7363,7 +8296,7 @@ class App(tk.Tk):
             False, result["use_filters"],
             Path(self.cfg.get("cache_dir")) / "preview" / "stripped",
             self.stop_event, crop=crop,
-            bits_per_mb=int(result.get("bits_per_mb", 3000)),
+            bits_per_mb=int(result.get("bits_per_mb", 6000)),
             start_index=start, end_index=end,
         )
         self.worker.start()
@@ -7687,9 +8620,9 @@ class App(tk.Tk):
     def show_help(self) -> None:
         messagebox.showinfo(
             APP_TITLE,
-            "1. 点「添加 SWF/FLA」或「添加文件夹」，把 SWF/FLA 加入队列。\n"
+            "1. 点「添加 SWF/FLA」或「添加文件夹」，或直接把 SWF/FLA/XFL 文件或文件夹拖进窗口，加入队列。\n"
             "2. 点「批量解包」，等状态变成完成（约 5–30 秒/只）。\n"
-            "3. 双击队列里的文件，在中间选择动画（XFL 直接解析；二进制 FLA 用 Animate 导出修改后的帧）。\n"
+            "3. 单击队列里已解包的文件即可预览；未解包时双击解析（XFL 直接解析；二进制 FLA 用 Animate 导出修改后的帧）。\n"
             "4. 拖动帧滑块选一帧，或点「▶ 播放」连续预览；\n"
             "   动画帧就绪后点「帧总览」可看缩略图网格，单击跳帧。\n"
             "   勾选「仅区段」可只循环/导出起止帧；点「☆ 收藏」收集候选帧。\n"
@@ -7911,13 +8844,25 @@ class App(tk.Tk):
         elif kind == "material_log":
             self.log(event[1])
         elif kind == "material_catalog":
-            _, dialog, pets, source = event
+            _, dialog, pets, skins, source = event
             if self._dialog_alive(dialog):
-                dialog.on_catalog(pets, source)
+                dialog.on_catalog(pets, skins, source)
         elif kind == "material_catalog_error":
             _, dialog, msg = event
             if self._dialog_alive(dialog):
                 dialog.on_catalog_error(msg)
+        elif kind == "material_npc_catalog":
+            _, dialog, npcs, source = event
+            if self._dialog_alive(dialog):
+                dialog.on_npc_catalog(npcs, source)
+        elif kind == "material_npc_error":
+            _, dialog, msg = event
+            if self._dialog_alive(dialog):
+                dialog.on_npc_error(msg)
+        elif kind == "material_preview":
+            _, dialog, kind_name, token, path, error = event
+            if self._dialog_alive(dialog):
+                dialog.on_preview(kind_name, token, path, error)
         elif kind == "material_done":
             _, dialog, ok, canceled, paths, added, failures, total = event
             for path in added:
@@ -8895,7 +9840,7 @@ class MovDialog(tk.Toplevel):
     CODECS = (
         ("ProRes 4444（透明，推荐）", "prores4444"),
         ("QuickTime RLE（透明，无损大文件）", "qtrle"),
-        ("H.264（不透明，体积小）", "h264"),
+        ("H.264（不透明，高画质）", "h264"),
     )
     QUALITIES = (
         ("小体积", 1500),
@@ -8919,8 +9864,8 @@ class MovDialog(tk.Toplevel):
         self.size_var = tk.StringVar(value="1920")
         self.fps_var = tk.StringVar(value=f"{default_fps:.0f}")
         self.codec_var = tk.StringVar(value=self.CODECS[0][0])
-        self.quality_var = tk.StringVar(value=self.QUALITIES[1][0])
-        self.filters_var = tk.BooleanVar(value=False)
+        self.quality_var = tk.StringVar(value=self.QUALITIES[2][0])
+        self.filters_var = tk.BooleanVar(value=True)
 
         body = ttk.Frame(self, padding=12)
         body.pack(fill="both", expand=True)
@@ -9040,7 +9985,7 @@ class MapExportDialog(tk.Toplevel):
         ("自定义", None),
     )
     CODECS = (
-        ("H.264（推荐，体积小）", "h264"),
+        ("H.264（高画质，推荐）", "h264"),
         ("ProRes 422 HQ（高码率，适合剪辑）", "prores"),
     )
 
@@ -9277,15 +10222,28 @@ class MaterialDownloadDialog(tk.Toplevel):
         self.app = app
         self.pets: list[dict] = []
         self.pets_by_id: dict[str, dict] = {}
+        self.skins: list[dict] = []
+        self.skins_by_id: dict[str, dict] = {}
+        self.skins_by_pet: dict[str, list[dict]] = {}
+        self.npcs: list[dict] = []
+        self.npcs_by_id: dict[str, dict] = {}
         self.worker: MaterialDownloadWorker | None = None
         self.catalog_worker: threading.Thread | None = None
+        self.npc_worker: threading.Thread | None = None
         self.stop_event = threading.Event()
         self.running = False
         self._search_after = None
+        self._skin_search_after = None
+        self._npc_search_after = None
+        self._manual_npc_after = None
+        self._auto_refresh_after = None
+
+        self._preview_panels: dict[str, dict] = {}
+        self._preview_after: str | None = None
 
         self.title("在线素材下载")
-        self.geometry("960x680")
-        self.minsize(860, 560)
+        self.geometry("1180x720")
+        self.minsize(1000, 600)
         self.transient(app)
 
         self.download_dir_var = tk.StringVar(
@@ -9295,16 +10253,28 @@ class MaterialDownloadDialog(tk.Toplevel):
         self.pet_action_var = tk.BooleanVar(value=True)
         self.pet_preview_var = tk.BooleanVar(value=True)
         self.pet_icon_var = tk.BooleanVar(value=False)
+        self.pet_skins_var = tk.BooleanVar(value=False)
+        self.npc_preview_var = tk.BooleanVar(value=True)
         self.search_var = tk.StringVar()
+        self.skin_search_var = tk.StringVar()
+        self.npc_search_var = tk.StringVar()
         self.map_ids_var = tk.StringVar()
         self.npc_ids_var = tk.StringVar()
         self.count_var = tk.StringVar(value="宠物列表加载中…")
+        self.skin_count_var = tk.StringVar(value="皮肤列表加载中…")
+        self.npc_count_var = tk.StringVar(value="NPC列表加载中…")
         self.status_var = tk.StringVar(value="就绪")
 
         self._build_ui()
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
         self.search_var.trace_add("write", self._on_search_changed)
+        self.skin_search_var.trace_add("write", self._on_skin_search_changed)
+        self.npc_search_var.trace_add("write", self._on_npc_search_changed)
+        self.npc_ids_var.trace_add("write", self._on_manual_npc_changed)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._load_catalog(force=False)
+        self._load_npc_catalog(force=False)
+        self._schedule_auto_refresh()
 
     # -- 界面 ---------------------------------------------------------
 
@@ -9314,6 +10284,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         self.notebook = ttk.Notebook(outer)
         self.notebook.pack(fill="both", expand=True)
         self._build_pet_tab(self.notebook)
+        self._build_skin_tab(self.notebook)
         self._build_map_tab(self.notebook)
         self._build_npc_tab(self.notebook)
         self._build_bottom(outer)
@@ -9331,7 +10302,7 @@ class MaterialDownloadDialog(tk.Toplevel):
             side="left", padx=(4, 8)
         )
         ttk.Label(
-            top, text="输入编号或名称；可按住 Ctrl / Shift 多选批量下载",
+            top, text="单击预览 · Ctrl / Shift 多选 · Ctrl+A 全选",
             foreground="#666",
         ).pack(side="left")
         self.refresh_catalog_btn = ttk.Button(
@@ -9339,28 +10310,107 @@ class MaterialDownloadDialog(tk.Toplevel):
         )
         self.refresh_catalog_btn.pack(side="right")
 
+        body = ttk.Frame(tab)
+        body.grid(row=1, column=0, columnspan=2, sticky="nsew")
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
         self.pet_tree = ttk.Treeview(
-            tab,
-            columns=("id", "name", "src", "icon"),
+            body,
+            columns=("id", "name", "skins", "src", "icon"),
             show="headings",
             selectmode="extended",
             height=14,
         )
         for key, text, width, anchor in (
-            ("id", "编号", 70, "center"),
-            ("name", "名称", 220, "w"),
-            ("src", "动作 SWF", 140, "w"),
-            ("icon", "图标 PNG", 140, "w"),
+            ("id", "编号", 64, "center"),
+            ("name", "名称", 190, "w"),
+            ("skins", "皮肤", 44, "center"),
+            ("src", "动作 SWF", 132, "w"),
+            ("icon", "图标 PNG", 132, "w"),
         ):
             self.pet_tree.heading(key, text=text)
             self.pet_tree.column(
                 key, width=width, anchor=anchor, stretch=(key == "name")
             )
-        self.pet_tree.grid(row=1, column=0, sticky="nsew")
-        ysb = ttk.Scrollbar(tab, orient="vertical", command=self.pet_tree.yview)
-        ysb.grid(row=1, column=1, sticky="ns")
+        self.pet_tree.grid(row=0, column=0, sticky="nsew")
+        ysb = ttk.Scrollbar(body, orient="vertical", command=self.pet_tree.yview)
+        ysb.grid(row=0, column=1, sticky="ns")
         self.pet_tree.configure(yscrollcommand=ysb.set)
         self.pet_tree.bind("<Double-1>", lambda _e: self.start_download())
+        self.pet_tree.bind("<<TreeviewSelect>>", self._on_pet_select)
+        self.pet_tree.bind(
+            "<Control-a>", lambda _e, t=self.pet_tree: self._select_all_tree(t)
+        )
+        self._build_preview_panel(body, "pet")
+
+        opts = ttk.Frame(tab)
+        opts.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Label(opts, text="下载内容：").pack(side="left")
+        ttk.Checkbutton(
+            opts, text="动作 SWF（战斗等全部动作）", variable=self.pet_action_var
+        ).pack(side="left", padx=(4, 10))
+        ttk.Checkbutton(
+            opts, text="待机预览 SWF", variable=self.pet_preview_var
+        ).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(
+            opts, text="图标 PNG", variable=self.pet_icon_var
+        ).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(
+            opts, text="同时下载对应皮肤（若有）", variable=self.pet_skins_var
+        ).pack(side="left")
+        ttk.Label(tab, textvariable=self.count_var, foreground="#666").grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(4, 0)
+        )
+
+    def _build_skin_tab(self, notebook) -> None:
+        tab = ttk.Frame(notebook, padding=8)
+        notebook.add(tab, text="宠物皮肤")
+        tab.rowconfigure(1, weight=1)
+        tab.columnconfigure(0, weight=1)
+
+        top = ttk.Frame(tab)
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        ttk.Label(top, text="搜索：").pack(side="left")
+        ttk.Entry(top, textvariable=self.skin_search_var, width=26).pack(
+            side="left", padx=(4, 8)
+        )
+        ttk.Label(
+            top, text="单击预览 · 按皮肤名 / 宠物名 / 编号搜索 · Ctrl+A 全选",
+            foreground="#666",
+        ).pack(side="left")
+
+        body = ttk.Frame(tab)
+        body.grid(row=1, column=0, columnspan=2, sticky="nsew")
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+        self.skin_tree = ttk.Treeview(
+            body,
+            columns=("id", "name", "pet", "src", "icon"),
+            show="headings",
+            selectmode="extended",
+            height=14,
+        )
+        for key, text, width, anchor in (
+            ("id", "皮肤编号", 76, "center"),
+            ("name", "皮肤名称", 200, "w"),
+            ("pet", "对应宠物", 130, "w"),
+            ("src", "动作 SWF", 130, "w"),
+            ("icon", "图标 PNG", 130, "w"),
+        ):
+            self.skin_tree.heading(key, text=text)
+            self.skin_tree.column(
+                key, width=width, anchor=anchor, stretch=(key == "name")
+            )
+        self.skin_tree.grid(row=0, column=0, sticky="nsew")
+        ysb = ttk.Scrollbar(body, orient="vertical", command=self.skin_tree.yview)
+        ysb.grid(row=0, column=1, sticky="ns")
+        self.skin_tree.configure(yscrollcommand=ysb.set)
+        self.skin_tree.bind("<Double-1>", lambda _e: self.start_download())
+        self.skin_tree.bind("<<TreeviewSelect>>", self._on_skin_select)
+        self.skin_tree.bind(
+            "<Control-a>", lambda _e, t=self.skin_tree: self._select_all_tree(t)
+        )
+        self._build_preview_panel(body, "skin")
 
         opts = ttk.Frame(tab)
         opts.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
@@ -9374,9 +10424,283 @@ class MaterialDownloadDialog(tk.Toplevel):
         ttk.Checkbutton(
             opts, text="图标 PNG", variable=self.pet_icon_var
         ).pack(side="left")
-        ttk.Label(opts, textvariable=self.count_var, foreground="#666").pack(
+        ttk.Label(opts, textvariable=self.skin_count_var, foreground="#666").pack(
             side="right"
         )
+
+    # -- 单击预览 -----------------------------------------------------
+
+    @staticmethod
+    def _select_all_tree(tree) -> str:
+        children = tree.get_children()
+        if children:
+            tree.selection_set(children)
+            tree.focus(children[0])
+        return "break"
+
+    def _build_preview_panel(self, parent, kind: str) -> None:
+        frame = ttk.LabelFrame(parent, text="预览", padding=6)
+        frame.grid(row=0, column=2, sticky="ns", padx=(8, 0))
+        canvas = tk.Canvas(
+            frame, width=240, height=220, bg="#f5f6f8",
+            highlightthickness=1, highlightbackground="#d0d0d0",
+        )
+        canvas.pack()
+        canvas.create_text(
+            120, 110, text="单击列表项\n加载预览", fill="#999",
+            font=("Microsoft YaHei UI", 10), justify="center", tags="msg",
+        )
+        info_var = tk.StringVar(value="")
+        ttk.Label(
+            frame, textvariable=info_var, foreground="#555",
+            wraplength=236, justify="left",
+        ).pack(fill="x", pady=(6, 0))
+        self._preview_panels[kind] = {
+            "canvas": canvas, "info_var": info_var,
+            "photo": None, "token": 0, "entity": None,
+        }
+
+    @staticmethod
+    def _preview_cache_name(kind: str, entity: dict) -> str:
+        return f"{kind}_{entity.get('id', '')}.png"
+
+    @staticmethod
+    def _preview_url(kind: str, entity: dict) -> str:
+        if kind == "npc":
+            return f"{RESOURCE_BASE}/res/npc/{entity['id']}/preview.png"
+        icon = str(entity.get("iconSrc") or "")
+        if not icon:
+            return ""
+        return f"{RESOURCE_BASE}/res/combat/icons/{quote(Path(icon).name)}"
+
+    def _preview_info_text(self, kind: str, entity: dict) -> str:
+        name = str(entity.get("name") or "（未命名）")
+        if kind == "npc":
+            lines = [f"NPC 编号：{entity.get('id', '')}", f"名称：{name}"]
+            remark = str(entity.get("remark") or "").strip()
+            if remark:
+                lines.append(f"备注：{remark}")
+            return "\n".join(lines)
+        if kind == "skin":
+            pet = self.pets_by_id.get(str(entity.get("pet_id") or ""), {})
+            pet_label = (
+                f"{pet.get('name')}（{pet.get('id')}）" if pet else ""
+            )
+            lines = [
+                f"皮肤编号：{entity.get('id', '')}", f"名称：{name}",
+            ]
+            if pet_label:
+                lines.append(f"对应宠物：{pet_label}")
+            lines.append(f"动作：{entity.get('src', '')}")
+            return "\n".join(lines)
+        skins = self._pet_skins(str(entity.get("id") or ""))
+        lines = [
+            f"宠物编号：{entity.get('id', '')}", f"名称：{name}",
+            f"动作：{entity.get('src', '')}",
+            f"待机：{entity.get('previewSrc', '')}",
+            f"图标：{entity.get('iconSrc', '')}",
+        ]
+        if skins:
+            lines.append(
+                "皮肤：" + "、".join(str(s.get("name") or "") for s in skins[:4])
+            )
+        return "\n".join(lines)
+
+    def _set_preview_message(self, kind: str, token: int, text: str) -> None:
+        panel = self._preview_panels.get(kind)
+        if not panel or panel["token"] != token:
+            return
+        canvas = panel["canvas"]
+        canvas.delete("all")
+        panel["photo"] = None
+        canvas.create_text(
+            120, 110, text=text, fill="#999",
+            font=("Microsoft YaHei UI", 10), justify="center", tags="msg",
+        )
+
+    def _display_preview_image(self, kind: str, token: int, path: Path) -> None:
+        panel = self._preview_panels.get(kind)
+        if not panel or panel["token"] != token:
+            return
+        try:
+            img = tk.PhotoImage(file=str(path))
+        except Exception as exc:
+            self._set_preview_message(kind, token, f"无法显示预览\n{exc}")
+            return
+        width, height = img.width(), img.height()
+        if max(width, height) > 220:
+            factor = max(1, math.ceil(max(width, height) / 220))
+            img = img.subsample(factor, factor)
+        elif max(width, height) > 0 and max(width, height) <= 100:
+            img = img.zoom(2, 2)
+        panel["photo"] = img
+        canvas = panel["canvas"]
+        canvas.delete("all")
+        canvas.create_image(120, 110, image=img)
+
+    @staticmethod
+    def _focused_iid(tree, selection) -> str:
+        """返回当前焦点行（最后单击/方向键所在行），避免多选时预览到别的行。"""
+        focus = tree.focus()
+        if focus and focus in selection:
+            return str(focus)
+        return str(selection[0]) if selection else ""
+
+    def _multi_note(self, count: int) -> str:
+        return f"已选 {count} 项，当前预览焦点项" if count > 1 else ""
+
+    def _on_pet_select(self, _event=None) -> None:
+        selection = self.pet_tree.selection()
+        if not selection:
+            self._clear_preview("pet")
+            return
+        iid = self._focused_iid(self.pet_tree, selection)
+        pet = self.pets_by_id.get(iid)
+        if pet is not None:
+            self._request_preview("pet", pet, self._multi_note(len(selection)))
+        self._update_selection_status()
+
+    def _on_skin_select(self, _event=None) -> None:
+        selection = self.skin_tree.selection()
+        if not selection:
+            self._clear_preview("skin")
+            return
+        iid = self._focused_iid(self.skin_tree, selection)
+        skin = self.skins_by_id.get(iid)
+        if skin is not None:
+            self._request_preview("skin", skin, self._multi_note(len(selection)))
+        self._update_selection_status()
+
+    def _on_npc_select(self, _event=None) -> None:
+        selection = self.npc_tree.selection()
+        if not selection:
+            self._clear_preview("npc")
+            return
+        iid = self._focused_iid(self.npc_tree, selection)
+        npc = self.npcs_by_id.get(iid)
+        if npc is not None:
+            self._request_preview("npc", npc, self._multi_note(len(selection)))
+        self._update_selection_status()
+
+    def _on_manual_npc_changed(self, *_args) -> None:
+        if self._manual_npc_after is not None:
+            try:
+                self.after_cancel(self._manual_npc_after)
+            except Exception:
+                pass
+        self._manual_npc_after = self.after(350, self._refresh_manual_npc_preview)
+
+    def _refresh_manual_npc_preview(self) -> None:
+        self._manual_npc_after = None
+        ids = self._parse_ids(self.npc_ids_var.get())
+        if ids:
+            nid = ids[0]
+            npc = self.npcs_by_id.get(nid)
+            if npc is None:
+                npc = {"id": nid, "name": "", "remark": ""}
+            note = "手动编号预览" if len(ids) == 1 else f"手动编号共 {len(ids)} 个，当前预览第一个"
+            self._request_preview("npc", npc, note)
+        else:
+            self._on_npc_select()
+        self._update_selection_status()
+
+    def _clear_preview(self, kind: str) -> None:
+        panel = self._preview_panels.get(kind)
+        if not panel:
+            return
+        panel["token"] += 1
+        panel["entity"] = None
+        panel["info_var"].set("")
+        self._set_preview_message(kind, panel["token"], "单击列表项\n加载预览")
+        self._update_selection_status()
+
+    def _request_preview(self, kind: str, entity: dict, note: str = "") -> None:
+        panel = self._preview_panels.get(kind)
+        if not panel:
+            return
+        panel["token"] += 1
+        token = panel["token"]
+        panel["entity"] = entity
+        info = self._preview_info_text(kind, entity)
+        if note:
+            info += f"\n\n{note}"
+        panel["info_var"].set(info)
+        cache_dir = Path(self.app.cfg.get("cache_dir")) / "thumbs"
+        cache_path = cache_dir / self._preview_cache_name(kind, entity)
+        url = self._preview_url(kind, entity)
+        if url and cache_path.is_file() and cache_path.stat().st_size > 0:
+            self._display_preview_image(kind, token, cache_path)
+            return
+        if not url:
+            self._set_preview_message(kind, token, "暂无预览")
+            return
+        self._set_preview_message(kind, token, "加载预览中…")
+
+        def work() -> None:
+            try:
+                with urllib.request.urlopen(resource_request(url), timeout=15) as resp:
+                    data = resp.read()
+                if not data:
+                    raise ValueError("空文件")
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = cache_path.with_name(cache_path.name + ".part")
+                tmp.write_bytes(data)
+                tmp.replace(cache_path)
+                self.app.post((
+                    "material_preview", self, kind, token, str(cache_path), None,
+                ))
+            except Exception as exc:
+                self.app.post((
+                    "material_preview", self, kind, token, None, str(exc),
+                ))
+
+        threading.Thread(target=work, daemon=True).start()
+        self._update_selection_status()
+
+    def on_preview(self, kind: str, token: int, path: str | None,
+                   error: str | None) -> None:
+        panel = self._preview_panels.get(kind)
+        if not panel or panel["token"] != token:
+            return
+        if error or not path:
+            self._set_preview_message(kind, token, "预览加载失败")
+            return
+        self._display_preview_image(kind, token, Path(path))
+
+    def _on_tab_changed(self, _event=None) -> None:
+        if not self.running:
+            self.status_var.set("就绪")
+        self._update_selection_status()
+
+    def _update_selection_status(self) -> None:
+        if self.running:
+            return
+        try:
+            tab_index = self.notebook.index(self.notebook.select())
+        except tk.TclError:
+            return
+        if tab_index == 0:
+            count = len(self.pet_tree.selection())
+            skins = 0
+            for iid in self.pet_tree.selection():
+                skins += len(self._pet_skins(str(iid)))
+            if count:
+                extra = f"（含皮肤 {skins} 个）" if self.pet_skins_var.get() and skins else ""
+                self.status_var.set(f"已选 {count} 只宠物{extra}")
+            else:
+                self.status_var.set("单击列表项预览，Ctrl / Shift 多选")
+        elif tab_index == 1:
+            count = len(self.skin_tree.selection())
+            self.status_var.set(
+                f"已选 {count} 个皮肤" if count else "单击列表项预览，Ctrl / Shift 多选"
+            )
+        elif tab_index == 3:
+            count = len(self.npc_tree.selection())
+            manual = len(self._parse_ids(self.npc_ids_var.get()))
+            if count or manual:
+                self.status_var.set(f"已选 {count} 个 NPC，手动编号 {manual} 个")
+            else:
+                self.status_var.set("单击列表项预览，可手动输入编号")
 
     def _build_map_tab(self, notebook) -> None:
         tab = ttk.Frame(notebook, padding=8)
@@ -9402,23 +10726,77 @@ class MaterialDownloadDialog(tk.Toplevel):
     def _build_npc_tab(self, notebook) -> None:
         tab = ttk.Frame(notebook, padding=8)
         notebook.add(tab, text="NPC 人物")
-        tab.columnconfigure(1, weight=1)
-        ttk.Label(tab, text="NPC 编号（多个用逗号或空格分隔）：").grid(
-            row=0, column=0, sticky="w"
+        tab.rowconfigure(1, weight=1)
+        tab.columnconfigure(0, weight=1)
+
+        top = ttk.Frame(tab)
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        ttk.Label(top, text="搜索：").pack(side="left")
+        ttk.Entry(top, textvariable=self.npc_search_var, width=26).pack(
+            side="left", padx=(4, 8)
         )
-        ttk.Entry(tab, textvariable=self.npc_ids_var, width=32).grid(
-            row=0, column=1, sticky="w", padx=(6, 0)
+        ttk.Label(
+            top, text="单击预览 · 按编号 / 名称 / 备注搜索 · Ctrl+A 全选",
+            foreground="#666",
+        ).pack(side="left")
+        self.refresh_npc_btn = ttk.Button(
+            top, text="刷新列表", command=lambda: self._load_npc_catalog(force=True)
         )
+        self.refresh_npc_btn.pack(side="right")
+
+        body = ttk.Frame(tab)
+        body.grid(row=1, column=0, columnspan=2, sticky="nsew")
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+        self.npc_tree = ttk.Treeview(
+            body,
+            columns=("id", "name", "remark"),
+            show="headings",
+            selectmode="extended",
+            height=13,
+        )
+        for key, text, width, anchor in (
+            ("id", "NPC 编号", 84, "center"),
+            ("name", "名称", 200, "w"),
+            ("remark", "备注", 380, "w"),
+        ):
+            self.npc_tree.heading(key, text=text)
+            self.npc_tree.column(
+                key, width=width, anchor=anchor, stretch=(key == "remark")
+            )
+        self.npc_tree.grid(row=0, column=0, sticky="nsew")
+        ysb = ttk.Scrollbar(body, orient="vertical", command=self.npc_tree.yview)
+        ysb.grid(row=0, column=1, sticky="ns")
+        self.npc_tree.configure(yscrollcommand=ysb.set)
+        self.npc_tree.bind("<Double-1>", lambda _e: self.start_download())
+        self.npc_tree.bind("<<TreeviewSelect>>", self._on_npc_select)
+        self.npc_tree.bind(
+            "<Control-a>", lambda _e, t=self.npc_tree: self._select_all_tree(t)
+        )
+        self._build_preview_panel(body, "npc")
+
+        opts = ttk.Frame(tab)
+        opts.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Label(opts, text="手动编号（可选）：").pack(side="left")
+        ttk.Entry(opts, textvariable=self.npc_ids_var, width=26).pack(
+            side="left", padx=(4, 10)
+        )
+        ttk.Checkbutton(
+            opts, text="同时下载预览图 preview.png", variable=self.npc_preview_var
+        ).pack(side="left")
+        ttk.Label(opts, textvariable=self.npc_count_var, foreground="#666").pack(
+            side="right"
+        )
+
         ttk.Label(
             tab,
             text=(
-                "示例：145100 = 熙铭将军。\n"
-                "将下载 res/npc/<编号>/<编号>.swf 和 preview.png，"
+                "示例：145100 = 熙铭将军。将下载 res/npc/<编号>/<编号>.swf 和 preview.png，"
                 "保存到  保存目录/NPC/<编号>/。"
             ),
             foreground="#666",
             justify="left",
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
     def _build_bottom(self, outer) -> None:
         box = ttk.Frame(outer, padding=(0, 10, 0, 0))
@@ -9463,36 +10841,86 @@ class MaterialDownloadDialog(tk.Toplevel):
 
     # -- 宠物列表 -----------------------------------------------------
 
+    def _schedule_auto_refresh(self) -> None:
+        try:
+            self._auto_refresh_after = self.after(
+                CATALOG_AUTO_REFRESH_MS, self._auto_refresh_catalog
+            )
+        except tk.TclError:
+            self._auto_refresh_after = None
+
+    def _auto_refresh_catalog(self) -> None:
+        self._auto_refresh_after = None
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        if not self.running:
+            self._load_catalog(force=False)
+            self._load_npc_catalog(force=False)
+        self._schedule_auto_refresh()
+
+    def _set_catalog_data(self, pets: list[dict], skins: list[dict]) -> None:
+        self.pets = list(pets)
+        self.pets_by_id = {str(p["id"]): p for p in self.pets}
+        self.skins = list(skins or [])
+        self.skins_by_id = {str(s["id"]): s for s in self.skins}
+        self.skins_by_pet = {}
+        for skin in self.skins:
+            key = str(skin.get("pet_id") or "")
+            if key:
+                self.skins_by_pet.setdefault(key, []).append(skin)
+
     def _load_catalog(self, force: bool = False) -> None:
         if self.catalog_worker is not None and self.catalog_worker.is_alive():
             return
-        self.count_var.set("宠物列表加载中…")
+        cache_dir = Path(self.app.cfg.get("cache_dir"))
+        if not force and not self.pets:
+            cached = load_cached_catalog(cache_dir)
+            if cached:
+                pets, skins, meta = cached
+                self._set_catalog_data(pets, skins)
+                self._refresh_pet_list()
+                self._refresh_skin_list()
+        if not self.pets:
+            self.count_var.set("宠物列表加载中…")
+            self.skin_count_var.set("皮肤列表加载中…")
         try:
             self.refresh_catalog_btn.configure(state="disabled")
         except tk.TclError:
             pass
-        cache_dir = Path(self.app.cfg.get("cache_dir"))
 
         def work() -> None:
             try:
-                pets, source = fetch_pet_catalog(cache_dir, force=force)
+                pets, skins, source = fetch_pet_catalog(cache_dir, force=force)
             except Exception as exc:
                 self.app.post(("material_catalog_error", self, str(exc)))
                 return
-            self.app.post(("material_catalog", self, pets, source))
+            self.app.post(("material_catalog", self, pets, skins, source))
 
         self.catalog_worker = threading.Thread(target=work, daemon=True)
         self.catalog_worker.start()
 
-    def on_catalog(self, pets: list[dict], source: str) -> None:
-        self.pets = list(pets)
-        self.pets_by_id = {str(p["id"]): p for p in self.pets}
+    def on_catalog(self, pets: list[dict], skins: list[dict], source: str) -> None:
+        pets = list(pets)
+        skins = list(skins or [])
+        changed = pets != self.pets or skins != self.skins
+        self._set_catalog_data(pets, skins)
         try:
             self.refresh_catalog_btn.configure(state="normal")
         except tk.TclError:
             pass
-        self.app.log(f"宠物素材列表已加载：{len(self.pets)} 只（{source}）")
-        self._refresh_pet_list()
+        if changed:
+            self._refresh_pet_list()
+            self._refresh_skin_list()
+            self.app.log(
+                f"宠物素材列表已自动更新：{len(self.pets)} 只，皮肤 {len(self.skins)} 个（{source}）"
+            )
+        else:
+            self.app.log(
+                f"宠物素材列表已是最新：{len(self.pets)} 只，皮肤 {len(self.skins)} 个（{source}）"
+            )
 
     def on_catalog_error(self, msg: str) -> None:
         try:
@@ -9501,9 +10929,12 @@ class MaterialDownloadDialog(tk.Toplevel):
             pass
         if self.pets:
             self.count_var.set(f"刷新失败，继续使用已加载的 {len(self.pets)} 只宠物")
+            if not self.skins:
+                self.skin_count_var.set("皮肤列表加载失败")
             self.app.log(f"宠物列表刷新失败：{msg}")
         else:
             self.count_var.set("宠物列表加载失败")
+            self.skin_count_var.set("皮肤列表加载失败")
             messagebox.showerror(
                 "在线素材下载", f"无法获取宠物列表：\n{msg}", parent=self
             )
@@ -9515,6 +10946,17 @@ class MaterialDownloadDialog(tk.Toplevel):
             except Exception:
                 pass
         self._search_after = self.after(180, self._refresh_pet_list)
+
+    def _on_skin_search_changed(self, *_args) -> None:
+        if self._skin_search_after is not None:
+            try:
+                self.after_cancel(self._skin_search_after)
+            except Exception:
+                pass
+        self._skin_search_after = self.after(180, self._refresh_skin_list)
+
+    def _pet_skins(self, pet_id: str) -> list[dict]:
+        return self.skins_by_pet.get(str(pet_id), [])
 
     def _refresh_pet_list(self) -> None:
         self._search_after = None
@@ -9528,6 +10970,9 @@ class MaterialDownloadDialog(tk.Toplevel):
                 or query in str(p["name"]).lower()
                 or query in str(p["src"]).lower()
                 or query in str(p.get("previewSrc", "")).lower()
+                or query in " ".join(
+                    str(s.get("name") or "") for s in self._pet_skins(p["id"])
+                ).lower()
             ]
         total = len(matches)
         shown = matches[: self.MAX_LIST_ROWS]
@@ -9536,10 +10981,14 @@ class MaterialDownloadDialog(tk.Toplevel):
         except tk.TclError:
             pass
         for pet in shown:
+            skin_count = len(self._pet_skins(pet["id"]))
             try:
                 self.pet_tree.insert(
                     "", "end", iid=str(pet["id"]),
-                    values=(pet["id"], pet["name"], pet["src"], pet["iconSrc"]),
+                    values=(
+                        pet["id"], pet["name"], skin_count or "",
+                        pet["src"], pet["iconSrc"],
+                    ),
                 )
             except tk.TclError:
                 pass
@@ -9556,6 +11005,146 @@ class MaterialDownloadDialog(tk.Toplevel):
             )
             self.count_var.set(f"共 {total} 只宠物{suffix}")
 
+    def _refresh_skin_list(self) -> None:
+        self._skin_search_after = None
+        query = self.skin_search_var.get().strip().lower()
+        if not query:
+            matches = self.skins
+        else:
+            matches = []
+            for skin in self.skins:
+                pet = self.pets_by_id.get(str(skin.get("pet_id") or ""), {})
+                blob = " ".join((
+                    str(skin.get("id") or ""),
+                    str(skin.get("name") or ""),
+                    str(pet.get("id") or ""),
+                    str(pet.get("name") or ""),
+                )).lower()
+                if query in blob:
+                    matches.append(skin)
+        try:
+            self.skin_tree.delete(*self.skin_tree.get_children())
+        except tk.TclError:
+            pass
+        for skin in matches:
+            pet = self.pets_by_id.get(str(skin.get("pet_id") or ""), {})
+            pet_label = (
+                f"{pet.get('name')}（{pet.get('id')}）" if pet else ""
+            )
+            try:
+                self.skin_tree.insert(
+                    "", "end", iid=str(skin["id"]),
+                    values=(
+                        skin["id"], skin["name"], pet_label,
+                        skin["src"], skin["iconSrc"],
+                    ),
+                )
+            except tk.TclError:
+                pass
+        if query:
+            self.skin_count_var.set(f"匹配 {len(matches)} 个 · 共 {len(self.skins)} 个皮肤")
+        else:
+            self.skin_count_var.set(f"共 {len(self.skins)} 个皮肤")
+
+    # -- NPC 列表 -----------------------------------------------------
+
+    def _load_npc_catalog(self, force: bool = False) -> None:
+        if self.npc_worker is not None and self.npc_worker.is_alive():
+            return
+        cache_dir = Path(self.app.cfg.get("cache_dir"))
+        if not force and not self.npcs:
+            cached = load_cached_npc_catalog(cache_dir)
+            if cached:
+                npcs, _meta = cached
+                self._set_npc_data(npcs)
+                self._refresh_npc_list()
+        if not self.npcs:
+            self.npc_count_var.set("NPC列表加载中…")
+        try:
+            self.refresh_npc_btn.configure(state="disabled")
+        except tk.TclError:
+            pass
+
+        def work() -> None:
+            try:
+                npcs, source = fetch_npc_catalog(cache_dir, force=force)
+            except Exception as exc:
+                self.app.post(("material_npc_error", self, str(exc)))
+                return
+            self.app.post(("material_npc_catalog", self, npcs, source))
+
+        self.npc_worker = threading.Thread(target=work, daemon=True)
+        self.npc_worker.start()
+
+    def _set_npc_data(self, npcs: list[dict]) -> None:
+        self.npcs = list(npcs)
+        self.npcs_by_id = {str(n["id"]): n for n in self.npcs}
+
+    def on_npc_catalog(self, npcs: list[dict], source: str) -> None:
+        npcs = list(npcs or [])
+        changed = npcs != self.npcs
+        self._set_npc_data(npcs)
+        try:
+            self.refresh_npc_btn.configure(state="normal")
+        except tk.TclError:
+            pass
+        if changed:
+            self._refresh_npc_list()
+            self.app.log(f"NPC 列表已自动更新：{len(self.npcs)} 个（{source}）")
+        else:
+            self.app.log(f"NPC 列表已是最新：{len(self.npcs)} 个（{source}）")
+
+    def on_npc_error(self, msg: str) -> None:
+        try:
+            self.refresh_npc_btn.configure(state="normal")
+        except tk.TclError:
+            pass
+        if self.npcs:
+            self.app.log(
+                f"NPC 列表刷新失败，继续使用已加载的 {len(self.npcs)} 个：{msg}"
+            )
+        else:
+            self.npc_count_var.set("NPC列表加载失败，可手动输入编号")
+            self.app.log(f"NPC 列表加载失败：{msg}")
+
+    def _on_npc_search_changed(self, *_args) -> None:
+        if self._npc_search_after is not None:
+            try:
+                self.after_cancel(self._npc_search_after)
+            except Exception:
+                pass
+        self._npc_search_after = self.after(180, self._refresh_npc_list)
+
+    def _refresh_npc_list(self) -> None:
+        self._npc_search_after = None
+        query = self.npc_search_var.get().strip().lower()
+        if not query:
+            matches = self.npcs
+        else:
+            matches = [
+                n for n in self.npcs
+                if query in str(n.get("id") or "").lower()
+                or query in str(n.get("name") or "（未命名）").lower()
+                or query in str(n.get("remark") or "").lower()
+            ]
+        try:
+            self.npc_tree.delete(*self.npc_tree.get_children())
+        except tk.TclError:
+            pass
+        for npc in matches:
+            display_name = str(npc.get("name") or "（未命名）")
+            try:
+                self.npc_tree.insert(
+                    "", "end", iid=str(npc["id"]),
+                    values=(npc["id"], display_name, npc.get("remark") or ""),
+                )
+            except tk.TclError:
+                pass
+        if query:
+            self.npc_count_var.set(f"匹配 {len(matches)} 个 · 共 {len(self.npcs)} 个 NPC")
+        else:
+            self.npc_count_var.set(f"共 {len(self.npcs)} 个 NPC")
+
     # -- 下载 ---------------------------------------------------------
 
     @staticmethod
@@ -9565,6 +11154,33 @@ class MaterialDownloadDialog(tk.Toplevel):
             if token not in out:
                 out.append(token)
         return out
+
+    @staticmethod
+    def _asset_folder_name(entity: dict) -> str:
+        num = entity.get("num") or 0
+        label = safe_name(entity.get("name") or entity.get("id") or "")
+        return f"{num:04d}{label}" if num else label
+
+    def _append_asset_tasks(self, tasks: list[DownloadTask], entity: dict,
+                            folder: Path, label: str, add_queue: bool) -> None:
+        if self.pet_action_var.get() and entity.get("src"):
+            name = Path(entity["src"]).name
+            tasks.append(DownloadTask(
+                f"{RESOURCE_BASE}/res/combat/spirits/{quote(name)}",
+                folder / name, f"{label} 动作 SWF", add_queue,
+            ))
+        if self.pet_preview_var.get() and entity.get("previewSrc"):
+            name = Path(entity["previewSrc"]).name
+            tasks.append(DownloadTask(
+                f"{RESOURCE_BASE}/res/combat/previews/{quote(name)}",
+                folder / name, f"{label} 待机 SWF", add_queue,
+            ))
+        if self.pet_icon_var.get() and entity.get("iconSrc"):
+            name = Path(entity["iconSrc"]).name
+            tasks.append(DownloadTask(
+                f"{RESOURCE_BASE}/res/combat/icons/{quote(name)}",
+                folder / name, f"{label} 图标 PNG", False,
+            ))
 
     def start_download(self, *_args) -> None:
         if self.running:
@@ -9609,30 +11225,42 @@ class MaterialDownloadDialog(tk.Toplevel):
                 return
             for pid in ids:
                 pet = self.pets_by_id[str(pid)]
-                folder_name = (
-                    f"{pet['num']:04d}{safe_name(pet['name'])}"
-                    if pet["num"] else safe_name(pet["id"])
+                folder = root / self._asset_folder_name(pet)
+                self._append_asset_tasks(
+                    tasks, pet, folder, pet["name"], add_queue
                 )
-                folder = root / folder_name
-                if self.pet_action_var.get() and pet["src"]:
-                    name = Path(pet["src"]).name
-                    tasks.append(DownloadTask(
-                        f"{RESOURCE_BASE}/res/combat/spirits/{quote(name)}",
-                        folder / name, f"{pet['name']} 动作 SWF", add_queue,
-                    ))
-                if self.pet_preview_var.get() and pet["previewSrc"]:
-                    name = Path(pet["previewSrc"]).name
-                    tasks.append(DownloadTask(
-                        f"{RESOURCE_BASE}/res/combat/previews/{quote(name)}",
-                        folder / name, f"{pet['name']} 待机 SWF", add_queue,
-                    ))
-                if self.pet_icon_var.get() and pet["iconSrc"]:
-                    name = Path(pet["iconSrc"]).name
-                    tasks.append(DownloadTask(
-                        f"{RESOURCE_BASE}/res/combat/icons/{quote(name)}",
-                        folder / name, f"{pet['name']} 图标 PNG", False,
-                    ))
+                if self.pet_skins_var.get():
+                    for skin in self._pet_skins(pid):
+                        skin_folder = root / self._asset_folder_name(skin)
+                        self._append_asset_tasks(
+                            tasks, skin, skin_folder, skin["name"], add_queue
+                        )
         elif tab_index == 1:
+            ids = [
+                iid for iid in self.skin_tree.selection()
+                if str(iid) in self.skins_by_id
+            ]
+            if not ids:
+                messagebox.showinfo(
+                    "在线素材下载", "请先在皮肤列表里选择至少一个皮肤。", parent=self
+                )
+                return
+            if not (
+                self.pet_action_var.get()
+                or self.pet_preview_var.get()
+                or self.pet_icon_var.get()
+            ):
+                messagebox.showinfo(
+                    "在线素材下载", "请至少勾选一种下载内容。", parent=self
+                )
+                return
+            for sid in ids:
+                skin = self.skins_by_id[str(sid)]
+                folder = root / self._asset_folder_name(skin)
+                self._append_asset_tasks(
+                    tasks, skin, folder, skin["name"], add_queue
+                )
+        elif tab_index == 2:
             ids = self._parse_ids(self.map_ids_var.get())
             if not ids:
                 messagebox.showinfo(
@@ -9646,23 +11274,33 @@ class MaterialDownloadDialog(tk.Toplevel):
                     f"地图 {mid} scene.swf", add_queue,
                 ))
         else:
-            ids = self._parse_ids(self.npc_ids_var.get())
+            ids = [
+                iid for iid in self.npc_tree.selection()
+                if str(iid) in self.npcs_by_id
+            ]
+            for extra in self._parse_ids(self.npc_ids_var.get()):
+                if extra not in ids:
+                    ids.append(extra)
             if not ids:
                 messagebox.showinfo(
-                    "在线素材下载", "请输入 NPC 编号，例如 145100。", parent=self
+                    "在线素材下载",
+                    "请在列表里选择 NPC，或手动输入 NPC 编号（例如 145100）。",
+                    parent=self,
                 )
                 return
             for nid in ids:
+                npc_name = self.npcs_by_id.get(str(nid), {}).get("name") or f"NPC {nid}"
                 tasks.append(DownloadTask(
                     f"{RESOURCE_BASE}/res/npc/{nid}/{nid}.swf",
                     root / "NPC" / nid / f"{nid}.swf",
-                    f"NPC {nid} 动作 SWF", add_queue,
+                    f"{npc_name} 动作 SWF", add_queue,
                 ))
-                tasks.append(DownloadTask(
-                    f"{RESOURCE_BASE}/res/npc/{nid}/preview.png",
-                    root / "NPC" / nid / "preview.png",
-                    f"NPC {nid} 预览 PNG", False,
-                ))
+                if self.npc_preview_var.get():
+                    tasks.append(DownloadTask(
+                        f"{RESOURCE_BASE}/res/npc/{nid}/preview.png",
+                        root / "NPC" / nid / "preview.png",
+                        f"{npc_name} 预览 PNG", False,
+                    ))
 
         if not tasks:
             messagebox.showinfo("在线素材下载", "没有可下载的素材。", parent=self)
@@ -9768,6 +11406,24 @@ class MaterialDownloadDialog(tk.Toplevel):
                     self.worker.join(timeout=1.0)
             except Exception:
                 pass
+        if self._auto_refresh_after is not None:
+            try:
+                self.after_cancel(self._auto_refresh_after)
+            except Exception:
+                pass
+            self._auto_refresh_after = None
+        if self._npc_search_after is not None:
+            try:
+                self.after_cancel(self._npc_search_after)
+            except Exception:
+                pass
+            self._npc_search_after = None
+        if self._manual_npc_after is not None:
+            try:
+                self.after_cancel(self._manual_npc_after)
+            except Exception:
+                pass
+            self._manual_npc_after = None
         self.app.material_dialog = None
         self.destroy()
 
