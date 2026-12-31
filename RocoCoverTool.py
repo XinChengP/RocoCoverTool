@@ -62,7 +62,7 @@ from map_exporter import MapExporter, MapExportOptions, MapExportError
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 PRESETS_PATH = BASE_DIR / "presets.json"
@@ -1318,8 +1318,178 @@ def local_angel_config_paths() -> list[Path]:
     return paths
 
 
-def load_cached_catalog(cache_dir: Path) -> tuple[list[dict], list[dict], dict] | None:
-    """同步读取本地缓存（宠物列表、皮肤列表、元数据），供界面秒开。"""
+CATALOG_SCHEMA = 2
+SKILL_TYPE_LABELS = {"1": "物理", "2": "魔法"}
+EQUIP_TYPE_LABELS = {"0": "武器", "1": "防具", "2": "饰品"}
+CATALOG_KEYS = ("pets", "skins", "maps", "skills", "talents", "equipment", "weather")
+
+
+def parse_property_map(text: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for tag in re.findall(r"<PropertyDes\b([^>]*)/>", text, re.S):
+        attrs = dict(XML_ATTR_RE.findall(tag))
+        pid = str(attrs.get("id") or "").strip()
+        name = str(attrs.get("name") or "").strip()
+        if pid and name and pid not in result:
+            result[pid] = name
+    return result
+
+
+def parse_skill_catalog(text: str) -> list[dict]:
+    props = parse_property_map(text)
+    skills: list[dict] = []
+    seen: set[str] = set()
+    for tag in re.findall(r"<SpiritSkillDes\b([^>]*)/>", text, re.S):
+        attrs = dict(XML_ATTR_RE.findall(tag))
+        sid = str(attrs.get("id") or "").strip()
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        prop_id = str(attrs.get("property") or "").strip()
+        power = str(attrs.get("power") or "").strip()
+        pp = str(attrs.get("ppMax") or "").strip()
+        attack = str(attrs.get("attackType") or "").strip()
+        skills.append({
+            "id": sid,
+            "num": int(sid) if sid.isdigit() else 0,
+            "name": unescape(str(attrs.get("name") or "")),
+            "property_id": prop_id,
+            "property": props.get(prop_id, prop_id),
+            "power": power or "--",
+            "pp": pp or "--",
+            "speed": str(attrs.get("speed") or "").strip(),
+            "attack_type": SKILL_TYPE_LABELS.get(attack, "变化") if attack else "变化",
+            "description": unescape(str(attrs.get("description") or "")),
+            "src": str(attrs.get("src") or "").strip(),
+            "super_src": str(attrs.get("superFormSrc") or "").strip(),
+        })
+    skills.sort(key=lambda k: (k["num"], k["id"]))
+    return skills
+
+
+def parse_map_catalog(text: str) -> list[dict]:
+    best: dict[str, tuple[tuple[int, float], dict]] = {}
+    for tag in re.findall(r"<SceneDes\b([^>]*)/>", text, re.S):
+        attrs = dict(XML_ATTR_RE.findall(tag))
+        mid = str(attrs.get("id") or "").strip()
+        if not mid or not mid.isdigit():
+            continue
+        try:
+            scene_ver = int(str(attrs.get("sceneVer") or "0").strip() or 0)
+        except ValueError:
+            scene_ver = 0
+        try:
+            ver = float(str(attrs.get("ver") or "0").strip() or 0)
+        except ValueError:
+            ver = 0.0
+        bgm = [
+            b.strip() for b in re.split(r"[|,]", str(attrs.get("bgMusic") or ""))
+            if b.strip()
+        ]
+        item = {
+            "id": mid,
+            "num": int(mid),
+            "name": unescape(str(attrs.get("name") or "")),
+            "bgm": bgm,
+            "bgm_text": "|".join(bgm),
+            "scene_ver": scene_ver,
+            "ver": ver,
+        }
+        score = (scene_ver, ver)
+        if mid not in best or score > best[mid][0]:
+            best[mid] = (score, item)
+    maps = [item for _score, item in best.values()]
+    maps.sort(key=lambda m: (m["num"], m["id"]))
+    return maps
+
+
+def parse_talent_catalog(text: str) -> list[dict]:
+    talents: list[dict] = []
+    seen: set[str] = set()
+    for tag in re.findall(r"<talentDes\b([^>]*)/>", text, re.S):
+        attrs = dict(XML_ATTR_RE.findall(tag))
+        tid = str(attrs.get("id") or "").strip()
+        if not tid or tid in seen or tid == "0":
+            continue
+        seen.add(tid)
+        talents.append({
+            "id": tid,
+            "num": int(tid) if tid.isdigit() else 0,
+            "name": unescape(str(attrs.get("name") or "")),
+            "description": unescape(str(attrs.get("des") or "")),
+        })
+    talents.sort(key=lambda t: (t["num"], t["id"]))
+    return talents
+
+
+def parse_equipment_catalog(text: str) -> list[dict]:
+    items: list[dict] = []
+    seen: set[str] = set()
+    for tag in re.findall(r"<EquipmentDes\b([^>]*)/>", text, re.S):
+        attrs = dict(XML_ATTR_RE.findall(tag))
+        eid = str(attrs.get("id") or "").strip()
+        if not eid or eid in seen:
+            continue
+        seen.add(eid)
+        etype = str(attrs.get("type") or "0").strip()
+        items.append({
+            "id": eid,
+            "num": int(eid) if eid.isdigit() else 0,
+            "name": unescape(str(attrs.get("name") or "")),
+            "type": etype,
+            "type_label": EQUIP_TYPE_LABELS.get(etype, etype),
+            "level": str(attrs.get("level") or "").strip(),
+            "get_from": unescape(str(attrs.get("getFrom") or "")),
+        })
+    items.sort(key=lambda e: (e["num"], e["id"]))
+    return items
+
+
+def local_combat_config_paths() -> list[Path]:
+    paths = []
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        paths.append(
+            Path(appdata) / "Tencent" / "MingXi" / "MxMicroClient"
+            / "config" / "CombatConfig.xml"
+        )
+    return paths
+
+
+def parse_weather_catalog() -> list[dict]:
+    for candidate in local_combat_config_paths():
+        try:
+            if not candidate.is_file():
+                continue
+            text = candidate.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        weathers: list[dict] = []
+        seen: set[str] = set()
+        for tag in re.findall(r"<Weather\b([^>]*)>", text, re.S):
+            attrs = dict(XML_ATTR_RE.findall(tag))
+            wid = str(attrs.get("id") or "").strip()
+            tooltip = unescape(str(attrs.get("tooltip") or "")).strip()
+            if not wid or wid in seen or not tooltip or not wid.isdigit():
+                continue
+            if int(wid) >= 100:
+                continue
+            seen.add(wid)
+            name = tooltip.split("：", 1)[0].split(":", 1)[0].strip() or f"天气 {wid}"
+            weathers.append({
+                "id": wid,
+                "num": int(wid),
+                "name": name,
+                "description": tooltip,
+                "src": f"{wid}.swf",
+            })
+        weathers.sort(key=lambda w: (w["num"], w["id"]))
+        return weathers
+    return []
+
+
+def load_cached_catalog(cache_dir: Path) -> tuple[dict, dict] | None:
+    """同步读取本地缓存（宠物/皮肤/技能/地图/天赋/装备/天气），供界面秒开。"""
     path = Path(cache_dir) / "angel_pets.json"
     if not path.is_file():
         return None
@@ -1327,9 +1497,13 @@ def load_cached_catalog(cache_dir: Path) -> tuple[list[dict], list[dict], dict] 
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return None
-        pets = data.get("pets")
-        skins = data.get("skins")
-        if not isinstance(pets, list) or not pets:
+        if int(data.get("schema") or 0) != CATALOG_SCHEMA:
+            return None
+        catalog = {
+            key: data.get(key) if isinstance(data.get(key), list) else []
+            for key in CATALOG_KEYS
+        }
+        if not catalog["pets"]:
             return None
         mtime = path.stat().st_mtime
         meta = {
@@ -1338,28 +1512,29 @@ def load_cached_catalog(cache_dir: Path) -> tuple[list[dict], list[dict], dict] 
             "etag": str(data.get("etag") or ""),
             "checkedAt": float(data.get("checkedAt") or 0),
         }
-        return pets, skins if isinstance(skins, list) else [], meta
+        return catalog, meta
     except Exception:
         return None
 
 
-def _save_catalog_cache(json_path: Path, pets: list[dict], skins: list[dict],
+def _save_catalog_cache(json_path: Path, catalog: dict,
                         last_modified: str = "", etag: str = "",
                         checked_at: int | None = None) -> None:
     payload = {
+        "schema": CATALOG_SCHEMA,
         "saved": time.strftime("%Y-%m-%d %H:%M:%S"),
         "checkedAt": int(time.time()) if checked_at is None else int(checked_at),
         "lastModified": last_modified,
         "etag": etag,
-        "pets": pets,
-        "skins": skins,
     }
+    for key in CATALOG_KEYS:
+        payload[key] = catalog.get(key) or []
     json_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
 
 def fetch_pet_catalog(cache_dir: Path, force: bool = False,
-                      check_interval: int = CATALOG_CHECK_INTERVAL) -> tuple[list[dict], list[dict], str]:
-    """读取/自动爬取宠物与皮肤列表，返回 (宠物列表, 皮肤列表, 来源说明)。
+                      check_interval: int = CATALOG_CHECK_INTERVAL) -> tuple[dict, str]:
+    """读取/自动爬取宠物、皮肤、技能、地图、天赋、装备、天气目录。
 
     每次调用都会在线检查一次官方 Angel.config（带 If-Modified-Since / ETag 条件请求，
     未变化时服务端返回 304，不重复下载）；2 分钟内重复调用直接复用缓存。
@@ -1370,18 +1545,18 @@ def fetch_pet_catalog(cache_dir: Path, force: bool = False,
     json_path = cache_dir / "angel_pets.json"
     cached = load_cached_catalog(cache_dir)
     if cached:
-        c_pets, c_skins, c_meta = cached
+        c_cat, c_meta = cached
         if (not force and c_meta["checkedAt"]
                 and time.time() - c_meta["checkedAt"] < check_interval):
             stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(c_meta["mtime"]))
-            return c_pets, c_skins, f"本地缓存（{stamp}）"
+            return c_cat, f"本地缓存（{stamp}）"
 
     conditional: dict[str, str] = {}
     if cached:
-        if cached[2]["lastModified"]:
-            conditional["If-Modified-Since"] = cached[2]["lastModified"]
-        if cached[2]["etag"]:
-            conditional["If-None-Match"] = cached[2]["etag"]
+        if cached[1]["lastModified"]:
+            conditional["If-Modified-Since"] = cached[1]["lastModified"]
+        if cached[1]["etag"]:
+            conditional["If-None-Match"] = cached[1]["etag"]
 
     text = None
     source = ""
@@ -1411,16 +1586,16 @@ def fetch_pet_catalog(cache_dir: Path, force: bool = False,
         errors.append(f"在线获取失败：{exc}")
 
     if not_modified and cached:
-        c_pets, c_skins, c_meta = cached
+        c_cat, c_meta = cached
         try:
             _save_catalog_cache(
-                json_path, c_pets, c_skins,
+                json_path, c_cat,
                 c_meta["lastModified"], c_meta["etag"], int(time.time()),
             )
         except OSError:
             pass
         stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(c_meta["mtime"]))
-        return c_pets, c_skins, f"官方配置（已是最新，{stamp}）"
+        return c_cat, f"官方配置（已是最新，{stamp}）"
 
     if text is None:
         for candidate in local_angel_config_paths():
@@ -1433,9 +1608,9 @@ def fetch_pet_catalog(cache_dir: Path, force: bool = False,
                 errors.append(f"读取 {candidate} 失败：{exc}")
 
     if text is None and cached:
-        c_pets, c_skins, c_meta = cached
+        c_cat, c_meta = cached
         stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(c_meta["mtime"]))
-        return c_pets, c_skins, f"旧缓存（{stamp}，离线）"
+        return c_cat, f"旧缓存（{stamp}，离线）"
 
     if text is None:
         raise RuntimeError("；".join(errors) or "无法获取宠物列表")
@@ -1443,12 +1618,23 @@ def fetch_pet_catalog(cache_dir: Path, force: bool = False,
     pets = parse_pet_catalog(text)
     if not pets:
         raise RuntimeError("已获取配置，但没有解析到宠物数据")
-    skins = parse_skin_catalog(text)
+    weather = parse_weather_catalog()
+    if not weather and cached:
+        weather = list(cached[0].get("weather") or [])
+    catalog = {
+        "pets": pets,
+        "skins": parse_skin_catalog(text),
+        "maps": parse_map_catalog(text),
+        "skills": parse_skill_catalog(text),
+        "talents": parse_talent_catalog(text),
+        "equipment": parse_equipment_catalog(text),
+        "weather": weather,
+    }
     try:
-        _save_catalog_cache(json_path, pets, skins, last_modified, etag)
+        _save_catalog_cache(json_path, catalog, last_modified, etag)
     except OSError:
         pass
-    return pets, skins, source
+    return catalog, source
 
 
 # -- NPC 列表（publicNpcList + 场景 npc.xml + 任务脚本，自动爬取并缓存） ----
@@ -1798,6 +1984,7 @@ class DownloadTask:
     dest: Path
     label: str
     add_to_queue: bool = False
+    optional: bool = False
 
 
 class MaterialDownloadWorker(threading.Thread):
@@ -1860,6 +2047,13 @@ class MaterialDownloadWorker(threading.Thread):
                 if isinstance(exc, RuntimeError) and str(exc) == "已取消":
                     canceled = True
                     break
+                if (task.optional and isinstance(exc, urllib.error.HTTPError)
+                        and exc.code == 404):
+                    self.app.post((
+                        "material_log",
+                        f"跳过（官方无此文件）：{task.label}",
+                    ))
+                    continue
                 failures.append(task.label)
                 self.app.post(("material_log", f"下载失败：{task.label}：{exc}"))
                 continue
@@ -8844,9 +9038,9 @@ class App(tk.Tk):
         elif kind == "material_log":
             self.log(event[1])
         elif kind == "material_catalog":
-            _, dialog, pets, skins, source = event
+            _, dialog, catalog, source = event
             if self._dialog_alive(dialog):
-                dialog.on_catalog(pets, skins, source)
+                dialog.on_catalog(catalog, source)
         elif kind == "material_catalog_error":
             _, dialog, msg = event
             if self._dialog_alive(dialog):
@@ -10227,6 +10421,17 @@ class MaterialDownloadDialog(tk.Toplevel):
         self.skins_by_pet: dict[str, list[dict]] = {}
         self.npcs: list[dict] = []
         self.npcs_by_id: dict[str, dict] = {}
+        self.maps: list[dict] = []
+        self.maps_by_id: dict[str, dict] = {}
+        self.skills: list[dict] = []
+        self.skills_by_id: dict[str, dict] = {}
+        self.talents: list[dict] = []
+        self.equipment: list[dict] = []
+        self.weather: list[dict] = []
+        self.other_items: list[dict] = []
+        self.other_by_id: dict[str, dict] = {}
+        self._pending_map_tasks: list[DownloadTask] = []
+        self._catalog_snapshot: dict | None = None
         self.worker: MaterialDownloadWorker | None = None
         self.catalog_worker: threading.Thread | None = None
         self.npc_worker: threading.Thread | None = None
@@ -10236,6 +10441,9 @@ class MaterialDownloadDialog(tk.Toplevel):
         self._skin_search_after = None
         self._npc_search_after = None
         self._manual_npc_after = None
+        self._skill_search_after = None
+        self._map_search_after = None
+        self._other_search_after = None
         self._auto_refresh_after = None
 
         self._preview_panels: dict[str, dict] = {}
@@ -10255,21 +10463,34 @@ class MaterialDownloadDialog(tk.Toplevel):
         self.pet_icon_var = tk.BooleanVar(value=False)
         self.pet_skins_var = tk.BooleanVar(value=False)
         self.npc_preview_var = tk.BooleanVar(value=True)
+        self.map_npc_var = tk.BooleanVar(value=False)
+        self.map_bgm_var = tk.BooleanVar(value=False)
         self.search_var = tk.StringVar()
         self.skin_search_var = tk.StringVar()
+        self.skill_search_var = tk.StringVar()
+        self.map_search_var = tk.StringVar()
         self.npc_search_var = tk.StringVar()
+        self.other_search_var = tk.StringVar()
+        self.other_type_var = tk.StringVar(value="天赋素材")
         self.map_ids_var = tk.StringVar()
         self.npc_ids_var = tk.StringVar()
         self.count_var = tk.StringVar(value="宠物列表加载中…")
         self.skin_count_var = tk.StringVar(value="皮肤列表加载中…")
+        self.skill_count_var = tk.StringVar(value="技能列表加载中…")
+        self.map_count_var = tk.StringVar(value="地图列表加载中…")
         self.npc_count_var = tk.StringVar(value="NPC列表加载中…")
+        self.other_count_var = tk.StringVar(value="素材列表加载中…")
+        self.other_hint_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="就绪")
 
         self._build_ui()
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
         self.search_var.trace_add("write", self._on_search_changed)
         self.skin_search_var.trace_add("write", self._on_skin_search_changed)
+        self.skill_search_var.trace_add("write", self._on_skill_search_changed)
+        self.map_search_var.trace_add("write", self._on_map_search_changed)
         self.npc_search_var.trace_add("write", self._on_npc_search_changed)
+        self.other_search_var.trace_add("write", self._on_other_search_changed)
         self.npc_ids_var.trace_add("write", self._on_manual_npc_changed)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._load_catalog(force=False)
@@ -10285,8 +10506,10 @@ class MaterialDownloadDialog(tk.Toplevel):
         self.notebook.pack(fill="both", expand=True)
         self._build_pet_tab(self.notebook)
         self._build_skin_tab(self.notebook)
+        self._build_skill_tab(self.notebook)
         self._build_map_tab(self.notebook)
         self._build_npc_tab(self.notebook)
+        self._build_other_tab(self.notebook)
         self._build_bottom(outer)
 
     def _build_pet_tab(self, notebook) -> None:
@@ -10462,12 +10685,26 @@ class MaterialDownloadDialog(tk.Toplevel):
 
     @staticmethod
     def _preview_cache_name(kind: str, entity: dict) -> str:
+        if kind == "other":
+            return f"other_{entity.get('kind', '')}_{entity.get('id', '')}.png"
         return f"{kind}_{entity.get('id', '')}.png"
 
     @staticmethod
     def _preview_url(kind: str, entity: dict) -> str:
         if kind == "npc":
             return f"{RESOURCE_BASE}/res/npc/{entity['id']}/preview.png"
+        if kind == "other":
+            sub = entity.get("kind")
+            if sub == "talent":
+                return f"{RESOURCE_BASE}/res/talent/{entity['id']}_big.png"
+            if sub == "equipment":
+                return (
+                    f"{RESOURCE_BASE}/res/combat/equipments/"
+                    f"{entity.get('type', '0')}_{entity['id']}.png"
+                )
+            return ""
+        if kind in ("skill", "map"):
+            return ""
         icon = str(entity.get("iconSrc") or "")
         if not icon:
             return ""
@@ -10480,6 +10717,58 @@ class MaterialDownloadDialog(tk.Toplevel):
             remark = str(entity.get("remark") or "").strip()
             if remark:
                 lines.append(f"备注：{remark}")
+            return "\n".join(lines)
+        if kind == "skill":
+            lines = [
+                f"技能编号：{entity.get('id', '')}",
+                f"技能名称：{name}",
+                f"属性：{entity.get('property', '')} · "
+                f"{entity.get('attack_type', '')}",
+                f"威力：{entity.get('power', '')} · PP：{entity.get('pp', '')}",
+                f"特效文件：{entity.get('src', '')}",
+            ]
+            desc = str(entity.get("description") or "").strip()
+            if desc:
+                lines.append(f"说明：{desc}")
+            return "\n".join(lines)
+        if kind == "map":
+            lines = [
+                f"地图编号：{entity.get('id', '')}",
+                f"场景名称：{name}",
+            ]
+            bgm = str(entity.get("bgm_text") or "").strip()
+            if bgm:
+                lines.append(f"背景音乐：{bgm}")
+            lines.append(
+                f"场景文件：res/scene/{entity.get('id', '')}/scene.swf"
+            )
+            return "\n".join(lines)
+        if kind == "other":
+            sub = str(entity.get("kind") or "")
+            if sub == "talent":
+                lines = [
+                    f"天赋编号：{entity.get('id', '')}", f"名称：{name}",
+                ]
+                desc = str(entity.get("description") or "").strip()
+                if desc:
+                    lines.append(f"效果：{desc}")
+                return "\n".join(lines)
+            if sub == "equipment":
+                lines = [
+                    f"装备编号：{entity.get('id', '')}", f"名称：{name}",
+                    f"类型：{entity.get('type_label', '')}",
+                ]
+                if entity.get("level"):
+                    lines.append(f"等级：{entity.get('level')}")
+                if entity.get("get_from"):
+                    lines.append(f"获取途径：{entity.get('get_from')}")
+                return "\n".join(lines)
+            lines = [
+                f"天气编号：{entity.get('id', '')}", f"名称：{name}",
+            ]
+            desc = str(entity.get("description") or "").strip()
+            if desc:
+                lines.append(f"说明：{desc}")
             return "\n".join(lines)
         if kind == "skin":
             pet = self.pets_by_id.get(str(entity.get("pet_id") or ""), {})
@@ -10582,6 +10871,39 @@ class MaterialDownloadDialog(tk.Toplevel):
             self._request_preview("npc", npc, self._multi_note(len(selection)))
         self._update_selection_status()
 
+    def _on_skill_select(self, _event=None) -> None:
+        selection = self.skill_tree.selection()
+        if not selection:
+            self._clear_preview("skill")
+            return
+        iid = self._focused_iid(self.skill_tree, selection)
+        skill = self.skills_by_id.get(iid)
+        if skill is not None:
+            self._request_preview("skill", skill, self._multi_note(len(selection)))
+        self._update_selection_status()
+
+    def _on_map_select(self, _event=None) -> None:
+        selection = self.map_tree.selection()
+        if not selection:
+            self._clear_preview("map")
+            return
+        iid = self._focused_iid(self.map_tree, selection)
+        item = self.maps_by_id.get(iid)
+        if item is not None:
+            self._request_preview("map", item, self._multi_note(len(selection)))
+        self._update_selection_status()
+
+    def _on_other_select(self, _event=None) -> None:
+        selection = self.other_tree.selection()
+        if not selection:
+            self._clear_preview("other")
+            return
+        iid = self._focused_iid(self.other_tree, selection)
+        item = self.other_by_id.get(iid)
+        if item is not None:
+            self._request_preview("other", item, self._multi_note(len(selection)))
+        self._update_selection_status()
+
     def _on_manual_npc_changed(self, *_args) -> None:
         if self._manual_npc_after is not None:
             try:
@@ -10632,7 +10954,15 @@ class MaterialDownloadDialog(tk.Toplevel):
             self._display_preview_image(kind, token, cache_path)
             return
         if not url:
-            self._set_preview_message(kind, token, "暂无预览")
+            if kind == "skill":
+                msg = "技能特效 SWF\n无静态预览"
+            elif kind == "map":
+                msg = "地图场景 SWF\n无静态预览"
+            elif kind == "other" and entity.get("kind") == "weather":
+                msg = "天气特效 SWF\n无静态预览"
+            else:
+                msg = "暂无预览"
+            self._set_preview_message(kind, token, msg)
             return
         self._set_preview_message(kind, token, "加载预览中…")
 
@@ -10694,34 +11024,234 @@ class MaterialDownloadDialog(tk.Toplevel):
             self.status_var.set(
                 f"已选 {count} 个皮肤" if count else "单击列表项预览，Ctrl / Shift 多选"
             )
+        elif tab_index == 2:
+            count = len(self.skill_tree.selection())
+            self.status_var.set(
+                f"已选 {count} 个技能" if count else "单击列表项预览技能说明，Ctrl / Shift 多选"
+            )
         elif tab_index == 3:
+            count = len(self.map_tree.selection())
+            manual = len(self._parse_ids(self.map_ids_var.get()))
+            if count or manual:
+                self.status_var.set(f"已选 {count} 张地图，手动编号 {manual} 个")
+            else:
+                self.status_var.set("单击列表项预览地图信息，可手动输入编号")
+        elif tab_index == 4:
             count = len(self.npc_tree.selection())
             manual = len(self._parse_ids(self.npc_ids_var.get()))
             if count or manual:
                 self.status_var.set(f"已选 {count} 个 NPC，手动编号 {manual} 个")
             else:
                 self.status_var.set("单击列表项预览，可手动输入编号")
+        elif tab_index == 5:
+            count = len(self.other_tree.selection())
+            self.status_var.set(
+                f"已选 {count} 个素材" if count else "单击列表项预览，Ctrl / Shift 多选"
+            )
+
+    def _build_skill_tab(self, notebook) -> None:
+        tab = ttk.Frame(notebook, padding=8)
+        notebook.add(tab, text="技能特效")
+        tab.rowconfigure(1, weight=1)
+        tab.columnconfigure(0, weight=1)
+
+        top = ttk.Frame(tab)
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        ttk.Label(top, text="搜索：").pack(side="left")
+        ttk.Entry(top, textvariable=self.skill_search_var, width=26).pack(
+            side="left", padx=(4, 8)
+        )
+        ttk.Label(
+            top, text="按技能名 / 编号 / 说明 / 特效文件搜索 · Ctrl+A 全选",
+            foreground="#666",
+        ).pack(side="left")
+
+        body = ttk.Frame(tab)
+        body.grid(row=1, column=0, columnspan=2, sticky="nsew")
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+        self.skill_tree = ttk.Treeview(
+            body,
+            columns=("id", "name", "property", "power", "pp", "type", "src"),
+            show="headings",
+            selectmode="extended",
+            height=14,
+        )
+        for key, text, width, anchor in (
+            ("id", "技能编号", 70, "center"),
+            ("name", "技能名称", 150, "w"),
+            ("property", "属性", 55, "center"),
+            ("power", "威力", 55, "center"),
+            ("pp", "PP", 45, "center"),
+            ("type", "类型", 55, "center"),
+            ("src", "特效文件", 120, "w"),
+        ):
+            self.skill_tree.heading(key, text=text)
+            self.skill_tree.column(
+                key, width=width, anchor=anchor, stretch=(key == "name")
+            )
+        self.skill_tree.grid(row=0, column=0, sticky="nsew")
+        ysb = ttk.Scrollbar(body, orient="vertical", command=self.skill_tree.yview)
+        ysb.grid(row=0, column=1, sticky="ns")
+        self.skill_tree.configure(yscrollcommand=ysb.set)
+        self.skill_tree.bind("<Double-1>", lambda _e: self.start_download())
+        self.skill_tree.bind("<<TreeviewSelect>>", self._on_skill_select)
+        self.skill_tree.bind(
+            "<Control-a>", lambda _e, t=self.skill_tree: self._select_all_tree(t)
+        )
+        self._build_preview_panel(body, "skill")
+
+        opts = ttk.Frame(tab)
+        opts.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Button(
+            opts, text="下载全部技能特效（去重）",
+            command=self.download_all_skill_effects,
+        ).pack(side="left")
+        ttk.Label(
+            opts, text="技能特效保存到 保存目录/技能特效/<特效文件>",
+            foreground="#666",
+        ).pack(side="left", padx=(10, 0))
+        ttk.Label(opts, textvariable=self.skill_count_var, foreground="#666").pack(
+            side="right"
+        )
 
     def _build_map_tab(self, notebook) -> None:
         tab = ttk.Frame(notebook, padding=8)
         notebook.add(tab, text="地图场景")
-        tab.columnconfigure(1, weight=1)
-        ttk.Label(tab, text="地图编号（多个用逗号或空格分隔）：").grid(
-            row=0, column=0, sticky="w"
+        tab.rowconfigure(1, weight=1)
+        tab.columnconfigure(0, weight=1)
+
+        top = ttk.Frame(tab)
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        ttk.Label(top, text="搜索：").pack(side="left")
+        ttk.Entry(top, textvariable=self.map_search_var, width=26).pack(
+            side="left", padx=(4, 8)
         )
-        ttk.Entry(tab, textvariable=self.map_ids_var, width=32).grid(
-            row=0, column=1, sticky="w", padx=(6, 0)
+        ttk.Label(
+            top, text="按地图编号 / 场景名称搜索 · Ctrl+A 全选",
+            foreground="#666",
+        ).pack(side="left")
+
+        body = ttk.Frame(tab)
+        body.grid(row=1, column=0, columnspan=2, sticky="nsew")
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+        self.map_tree = ttk.Treeview(
+            body,
+            columns=("id", "name", "bgm"),
+            show="headings",
+            selectmode="extended",
+            height=14,
+        )
+        for key, text, width, anchor in (
+            ("id", "地图编号", 80, "center"),
+            ("name", "场景名称", 220, "w"),
+            ("bgm", "背景音乐", 260, "w"),
+        ):
+            self.map_tree.heading(key, text=text)
+            self.map_tree.column(
+                key, width=width, anchor=anchor, stretch=(key == "name")
+            )
+        self.map_tree.grid(row=0, column=0, sticky="nsew")
+        ysb = ttk.Scrollbar(body, orient="vertical", command=self.map_tree.yview)
+        ysb.grid(row=0, column=1, sticky="ns")
+        self.map_tree.configure(yscrollcommand=ysb.set)
+        self.map_tree.bind("<Double-1>", lambda _e: self.start_download())
+        self.map_tree.bind("<<TreeviewSelect>>", self._on_map_select)
+        self.map_tree.bind(
+            "<Control-a>", lambda _e, t=self.map_tree: self._select_all_tree(t)
+        )
+        self._build_preview_panel(body, "map")
+
+        opts = ttk.Frame(tab)
+        opts.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Label(opts, text="手动编号（可选）：").pack(side="left")
+        ttk.Entry(opts, textvariable=self.map_ids_var, width=18).pack(
+            side="left", padx=(4, 8)
+        )
+        ttk.Checkbutton(
+            opts, text="同时下载 npc.xml（若有）", variable=self.map_npc_var
+        ).pack(side="left", padx=(0, 8))
+        ttk.Checkbutton(
+            opts, text="同时下载背景音乐", variable=self.map_bgm_var
+        ).pack(side="left")
+        ttk.Label(tab, textvariable=self.map_count_var, foreground="#666").grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(4, 0)
         )
         ttk.Label(
             tab,
             text=(
-                "示例：103 = 云烟桃源。\n"
-                "将下载 res/scene/<编号>/scene.swf，"
-                "保存到  保存目录/地图/<编号>/scene.swf。"
+                "场景 SWF 保存到 保存目录/地图/<编号>/scene.swf；"
+                "背景音乐保存到同目录；npc.xml 仅在官方存在时下载，缺失自动跳过。"
             ),
             foreground="#666",
             justify="left",
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(2, 0))
+
+    def _build_other_tab(self, notebook) -> None:
+        tab = ttk.Frame(notebook, padding=8)
+        notebook.add(tab, text="其他素材")
+        tab.rowconfigure(1, weight=1)
+        tab.columnconfigure(0, weight=1)
+
+        top = ttk.Frame(tab)
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        ttk.Label(top, text="类型：").pack(side="left")
+        type_box = ttk.Combobox(
+            top, textvariable=self.other_type_var, width=10, state="readonly",
+            values=("天赋素材", "装备图标", "天气特效"),
+        )
+        type_box.pack(side="left", padx=(4, 8))
+        type_box.bind("<<ComboboxSelected>>", self._on_other_type_changed)
+        ttk.Label(top, text="搜索：").pack(side="left")
+        ttk.Entry(top, textvariable=self.other_search_var, width=20).pack(
+            side="left", padx=(4, 8)
+        )
+        ttk.Label(
+            top, text="单击预览 · Ctrl/Shift 多选 · Ctrl+A 全选",
+            foreground="#666",
+        ).pack(side="left")
+
+        body = ttk.Frame(tab)
+        body.grid(row=1, column=0, columnspan=2, sticky="nsew")
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+        self.other_tree = ttk.Treeview(
+            body,
+            columns=("id", "name", "meta", "desc"),
+            show="headings",
+            selectmode="extended",
+            height=14,
+        )
+        for key, text, width, anchor in (
+            ("id", "编号", 64, "center"),
+            ("name", "名称", 150, "w"),
+            ("meta", "类型", 70, "center"),
+            ("desc", "说明", 300, "w"),
+        ):
+            self.other_tree.heading(key, text=text)
+            self.other_tree.column(
+                key, width=width, anchor=anchor, stretch=(key == "desc")
+            )
+        self.other_tree.grid(row=0, column=0, sticky="nsew")
+        ysb = ttk.Scrollbar(body, orient="vertical", command=self.other_tree.yview)
+        ysb.grid(row=0, column=1, sticky="ns")
+        self.other_tree.configure(yscrollcommand=ysb.set)
+        self.other_tree.bind("<Double-1>", lambda _e: self.start_download())
+        self.other_tree.bind("<<TreeviewSelect>>", self._on_other_select)
+        self.other_tree.bind(
+            "<Control-a>", lambda _e, t=self.other_tree: self._select_all_tree(t)
+        )
+        self._build_preview_panel(body, "other")
+
+        opts = ttk.Frame(tab)
+        opts.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Label(opts, textvariable=self.other_hint_var, foreground="#666").pack(
+            side="left"
+        )
+        ttk.Label(opts, textvariable=self.other_count_var, foreground="#666").pack(
+            side="right"
+        )
 
     def _build_npc_tab(self, notebook) -> None:
         tab = ttk.Frame(notebook, padding=8)
@@ -10861,16 +11391,30 @@ class MaterialDownloadDialog(tk.Toplevel):
             self._load_npc_catalog(force=False)
         self._schedule_auto_refresh()
 
-    def _set_catalog_data(self, pets: list[dict], skins: list[dict]) -> None:
-        self.pets = list(pets)
+    def _set_catalog_data(self, catalog: dict) -> None:
+        self.pets = list(catalog.get("pets") or [])
         self.pets_by_id = {str(p["id"]): p for p in self.pets}
-        self.skins = list(skins or [])
+        self.skins = list(catalog.get("skins") or [])
         self.skins_by_id = {str(s["id"]): s for s in self.skins}
         self.skins_by_pet = {}
         for skin in self.skins:
             key = str(skin.get("pet_id") or "")
             if key:
                 self.skins_by_pet.setdefault(key, []).append(skin)
+        self.maps = list(catalog.get("maps") or [])
+        self.maps_by_id = {str(m["id"]): m for m in self.maps}
+        self.skills = list(catalog.get("skills") or [])
+        self.skills_by_id = {str(k["id"]): k for k in self.skills}
+        self.talents = list(catalog.get("talents") or [])
+        self.equipment = list(catalog.get("equipment") or [])
+        self.weather = list(catalog.get("weather") or [])
+
+    def _refresh_all_catalog_lists(self) -> None:
+        self._refresh_pet_list()
+        self._refresh_skin_list()
+        self._refresh_skill_list()
+        self._refresh_map_list()
+        self._refresh_other_list()
 
     def _load_catalog(self, force: bool = False) -> None:
         if self.catalog_worker is not None and self.catalog_worker.is_alive():
@@ -10879,13 +11423,16 @@ class MaterialDownloadDialog(tk.Toplevel):
         if not force and not self.pets:
             cached = load_cached_catalog(cache_dir)
             if cached:
-                pets, skins, meta = cached
-                self._set_catalog_data(pets, skins)
-                self._refresh_pet_list()
-                self._refresh_skin_list()
+                catalog, _meta = cached
+                self._set_catalog_data(catalog)
+                self._catalog_snapshot = catalog
+                self._refresh_all_catalog_lists()
         if not self.pets:
             self.count_var.set("宠物列表加载中…")
             self.skin_count_var.set("皮肤列表加载中…")
+            self.skill_count_var.set("技能列表加载中…")
+            self.map_count_var.set("地图列表加载中…")
+            self.other_count_var.set("素材列表加载中…")
         try:
             self.refresh_catalog_btn.configure(state="disabled")
         except tk.TclError:
@@ -10893,33 +11440,37 @@ class MaterialDownloadDialog(tk.Toplevel):
 
         def work() -> None:
             try:
-                pets, skins, source = fetch_pet_catalog(cache_dir, force=force)
+                catalog, source = fetch_pet_catalog(cache_dir, force=force)
             except Exception as exc:
                 self.app.post(("material_catalog_error", self, str(exc)))
                 return
-            self.app.post(("material_catalog", self, pets, skins, source))
+            self.app.post(("material_catalog", self, catalog, source))
 
         self.catalog_worker = threading.Thread(target=work, daemon=True)
         self.catalog_worker.start()
 
-    def on_catalog(self, pets: list[dict], skins: list[dict], source: str) -> None:
-        pets = list(pets)
-        skins = list(skins or [])
-        changed = pets != self.pets or skins != self.skins
-        self._set_catalog_data(pets, skins)
+    def on_catalog(self, catalog: dict, source: str) -> None:
+        catalog = {
+            key: list(catalog.get(key) or []) for key in CATALOG_KEYS
+        }
+        changed = self._catalog_snapshot != catalog
+        self._set_catalog_data(catalog)
+        self._catalog_snapshot = catalog
         try:
             self.refresh_catalog_btn.configure(state="normal")
         except tk.TclError:
             pass
         if changed:
-            self._refresh_pet_list()
-            self._refresh_skin_list()
+            self._refresh_all_catalog_lists()
             self.app.log(
-                f"宠物素材列表已自动更新：{len(self.pets)} 只，皮肤 {len(self.skins)} 个（{source}）"
+                f"素材列表已自动更新：宠物 {len(self.pets)}、皮肤 {len(self.skins)}、"
+                f"技能 {len(self.skills)}、地图 {len(self.maps)}、"
+                f"天赋 {len(self.talents)}、装备 {len(self.equipment)}、天气 {len(self.weather)}（{source}）"
             )
         else:
             self.app.log(
-                f"宠物素材列表已是最新：{len(self.pets)} 只，皮肤 {len(self.skins)} 个（{source}）"
+                f"素材列表已是最新：宠物 {len(self.pets)}、皮肤 {len(self.skins)}、"
+                f"技能 {len(self.skills)}、地图 {len(self.maps)}（{source}）"
             )
 
     def on_catalog_error(self, msg: str) -> None:
@@ -10931,12 +11482,21 @@ class MaterialDownloadDialog(tk.Toplevel):
             self.count_var.set(f"刷新失败，继续使用已加载的 {len(self.pets)} 只宠物")
             if not self.skins:
                 self.skin_count_var.set("皮肤列表加载失败")
-            self.app.log(f"宠物列表刷新失败：{msg}")
+            if not self.skills:
+                self.skill_count_var.set("技能列表加载失败")
+            if not self.maps:
+                self.map_count_var.set("地图列表加载失败")
+            if not self.other_items:
+                self.other_count_var.set("素材列表加载失败")
+            self.app.log(f"素材列表刷新失败：{msg}")
         else:
             self.count_var.set("宠物列表加载失败")
             self.skin_count_var.set("皮肤列表加载失败")
+            self.skill_count_var.set("技能列表加载失败")
+            self.map_count_var.set("地图列表加载失败")
+            self.other_count_var.set("素材列表加载失败")
             messagebox.showerror(
-                "在线素材下载", f"无法获取宠物列表：\n{msg}", parent=self
+                "在线素材下载", f"无法获取素材列表：\n{msg}", parent=self
             )
 
     def _on_search_changed(self, *_args) -> None:
@@ -11045,6 +11605,183 @@ class MaterialDownloadDialog(tk.Toplevel):
             self.skin_count_var.set(f"匹配 {len(matches)} 个 · 共 {len(self.skins)} 个皮肤")
         else:
             self.skin_count_var.set(f"共 {len(self.skins)} 个皮肤")
+
+    # -- 技能特效 / 地图 / 其他素材列表 -------------------------------
+
+    def _on_skill_search_changed(self, *_args) -> None:
+        if self._skill_search_after is not None:
+            try:
+                self.after_cancel(self._skill_search_after)
+            except Exception:
+                pass
+        self._skill_search_after = self.after(180, self._refresh_skill_list)
+
+    def _refresh_skill_list(self) -> None:
+        self._skill_search_after = None
+        query = self.skill_search_var.get().strip().lower()
+        if not query:
+            matches = self.skills
+        else:
+            matches = [
+                k for k in self.skills
+                if query in str(k.get("id") or "").lower()
+                or query in str(k.get("name") or "").lower()
+                or query in str(k.get("property") or "").lower()
+                or query in str(k.get("description") or "").lower()
+                or query in str(k.get("src") or "").lower()
+            ]
+        total = len(matches)
+        shown = matches[: self.MAX_LIST_ROWS]
+        try:
+            self.skill_tree.delete(*self.skill_tree.get_children())
+        except tk.TclError:
+            pass
+        for skill in shown:
+            try:
+                self.skill_tree.insert(
+                    "", "end", iid=str(skill["id"]),
+                    values=(
+                        skill["id"], skill["name"], skill.get("property", ""),
+                        skill.get("power", ""), skill.get("pp", ""),
+                        skill.get("attack_type", ""), skill.get("src", ""),
+                    ),
+                )
+            except tk.TclError:
+                pass
+        if query:
+            suffix = (
+                f"，仅显示前 {self.MAX_LIST_ROWS} 条"
+                if total > self.MAX_LIST_ROWS else ""
+            )
+            self.skill_count_var.set(f"匹配 {total} 个{suffix} · 共 {len(self.skills)} 个技能")
+        else:
+            suffix = (
+                f"，仅显示前 {self.MAX_LIST_ROWS} 条，输入名称缩小范围"
+                if total > self.MAX_LIST_ROWS else ""
+            )
+            self.skill_count_var.set(f"共 {total} 个技能{suffix}")
+
+    def _on_map_search_changed(self, *_args) -> None:
+        if self._map_search_after is not None:
+            try:
+                self.after_cancel(self._map_search_after)
+            except Exception:
+                pass
+        self._map_search_after = self.after(180, self._refresh_map_list)
+
+    def _refresh_map_list(self) -> None:
+        self._map_search_after = None
+        query = self.map_search_var.get().strip().lower()
+        if not query:
+            matches = self.maps
+        else:
+            matches = [
+                m for m in self.maps
+                if query in str(m.get("id") or "").lower()
+                or query in str(m.get("name") or "").lower()
+                or query in str(m.get("bgm_text") or "").lower()
+            ]
+        try:
+            self.map_tree.delete(*self.map_tree.get_children())
+        except tk.TclError:
+            pass
+        for item in matches:
+            try:
+                self.map_tree.insert(
+                    "", "end", iid=str(item["id"]),
+                    values=(item["id"], item["name"], item.get("bgm_text", "")),
+                )
+            except tk.TclError:
+                pass
+        if query:
+            self.map_count_var.set(f"匹配 {len(matches)} 张 · 共 {len(self.maps)} 张地图")
+        else:
+            self.map_count_var.set(f"共 {len(self.maps)} 张地图")
+
+    def _other_type_kind(self) -> str:
+        return {
+            "天赋素材": "talent",
+            "装备图标": "equipment",
+            "天气特效": "weather",
+        }.get(self.other_type_var.get(), "talent")
+
+    def _on_other_type_changed(self, _event=None) -> None:
+        self.other_search_var.set("")
+        self._refresh_other_list()
+        self._clear_preview("other")
+
+    def _on_other_search_changed(self, *_args) -> None:
+        if self._other_search_after is not None:
+            try:
+                self.after_cancel(self._other_search_after)
+            except Exception:
+                pass
+        self._other_search_after = self.after(180, self._refresh_other_list)
+
+    def _refresh_other_list(self) -> None:
+        self._other_search_after = None
+        kind = self._other_type_kind()
+        if kind == "talent":
+            items = [dict(t, kind="talent") for t in self.talents]
+            self.other_hint_var.set(
+                "将下载天赋大图/小图 PNG 和描述 SWF（若有），保存到 保存目录/天赋/<编号><名称>/。"
+            )
+        elif kind == "equipment":
+            items = [dict(e, kind="equipment") for e in self.equipment]
+            self.other_hint_var.set(
+                "将下载装备图标 <类型>_<编号>.png，保存到 保存目录/装备图标/。"
+            )
+        else:
+            items = [dict(w, kind="weather") for w in self.weather]
+            self.other_hint_var.set(
+                "将下载天气特效 res/combat/weather/<编号>.swf，保存到 保存目录/战斗特效/weather/。"
+            )
+        query = self.other_search_var.get().strip().lower()
+        if query:
+            items = [
+                x for x in items
+                if query in str(x.get("id") or "").lower()
+                or query in str(x.get("name") or "").lower()
+                or query in str(x.get("description") or "").lower()
+                or query in str(x.get("type_label") or "").lower()
+            ]
+        self.other_items = items
+        self.other_by_id = {str(x["id"]): x for x in items}
+        try:
+            self.other_tree.delete(*self.other_tree.get_children())
+        except tk.TclError:
+            pass
+        for item in items:
+            iid = str(item["id"])
+            if kind == "talent":
+                values = (
+                    item["id"], item["name"], "天赋",
+                    item.get("description", ""),
+                )
+            elif kind == "equipment":
+                meta = f"Lv.{item.get('level', '')} · {item.get('get_from', '')}"
+                values = (
+                    item["id"], item["name"], item.get("type_label", ""), meta,
+                )
+            else:
+                values = (
+                    item["id"], item["name"], "天气",
+                    item.get("description", ""),
+                )
+            try:
+                self.other_tree.insert("", "end", iid=iid, values=values)
+            except tk.TclError:
+                pass
+        if kind == "talent":
+            total_label = f"{len(self.talents)} 个天赋"
+        elif kind == "equipment":
+            total_label = f"{len(self.equipment)} 件装备"
+        else:
+            total_label = f"{len(self.weather)} 个天气"
+        if query:
+            self.other_count_var.set(f"匹配 {len(items)} 个 · 共 {total_label}")
+        else:
+            self.other_count_var.set(f"共 {total_label}")
 
     # -- NPC 列表 -----------------------------------------------------
 
@@ -11182,13 +11919,11 @@ class MaterialDownloadDialog(tk.Toplevel):
                 folder / name, f"{label} 图标 PNG", False,
             ))
 
-    def start_download(self, *_args) -> None:
-        if self.running:
-            return
+    def _prepare_root(self) -> Path | None:
         root_text = self.download_dir_var.get().strip().strip('"')
         if not root_text:
             messagebox.showinfo("在线素材下载", "请先选择保存目录。", parent=self)
-            return
+            return None
         root = Path(root_text)
         try:
             root.mkdir(parents=True, exist_ok=True)
@@ -11196,9 +11931,96 @@ class MaterialDownloadDialog(tk.Toplevel):
             messagebox.showerror(
                 "在线素材下载", f"无法创建保存目录：\n{root}\n{exc}", parent=self
             )
-            return
+            return None
         self.app.cfg.set("download_dir", str(root))
         self.app.cfg.save()
+        return root
+
+    def _launch_download(self, tasks: list[DownloadTask], root: Path) -> None:
+        if not tasks:
+            messagebox.showinfo("在线素材下载", "没有可下载的素材。", parent=self)
+            return
+        self.running = True
+        self.stop_event = threading.Event()
+        self.progress.configure(maximum=max(1, len(tasks)), value=0)
+        self.status_var.set(f"开始下载 {len(tasks)} 个文件…")
+        self.start_btn.configure(state="disabled")
+        self.stop_btn.configure(state="normal")
+        self.app.log(f"开始在线素材下载：{len(tasks)} 个文件 → {root}")
+        self.worker = MaterialDownloadWorker(self.app, self, tasks, self.stop_event)
+        self.worker.start()
+
+    def _map_tasks(self, ids: list[str], root: Path, add_queue: bool) -> None:
+        for mid in ids:
+            item = self.maps_by_id.get(str(mid), {})
+            map_name = item.get("name") or f"地图 {mid}"
+            folder = root / "地图" / mid
+            tasks_scene = DownloadTask(
+                f"{RESOURCE_BASE}/res/scene/{mid}/scene.swf",
+                folder / "scene.swf",
+                f"{map_name} scene.swf", add_queue,
+            )
+            self._pending_map_tasks.append(tasks_scene)
+            if self.map_npc_var.get():
+                self._pending_map_tasks.append(DownloadTask(
+                    f"{RESOURCE_BASE}/res/scene/{mid}/npc.xml",
+                    folder / "npc.xml",
+                    f"{map_name} npc.xml", False, optional=True,
+                ))
+            if self.map_bgm_var.get():
+                for bgm in item.get("bgm") or []:
+                    self._pending_map_tasks.append(DownloadTask(
+                        f"{RESOURCE_BASE}/res/music/{quote(bgm)}",
+                        folder / bgm,
+                        f"{map_name} 背景音乐 {bgm}", False, optional=True,
+                    ))
+
+    def download_all_skill_effects(self) -> None:
+        if self.running:
+            return
+        if not self.skills:
+            messagebox.showinfo("在线素材下载", "技能列表尚未加载。", parent=self)
+            return
+        root = self._prepare_root()
+        if root is None:
+            return
+        srcs: list[str] = []
+        labels: dict[str, str] = {}
+        for skill in self.skills:
+            src = str(skill.get("src") or "").strip()
+            if not src:
+                continue
+            if src not in labels:
+                srcs.append(src)
+                labels[src] = str(skill.get("name") or "")
+        if not srcs:
+            messagebox.showinfo("在线素材下载", "技能列表里没有可下载的特效文件。", parent=self)
+            return
+        if not messagebox.askyesno(
+            "在线素材下载",
+            f"将下载全部 {len(srcs)} 个技能特效 SWF（已按特效文件去重）到：\n"
+            f"{root / '技能特效'}\n继续吗？",
+            parent=self,
+        ):
+            return
+        add_queue = bool(self.auto_queue_var.get())
+        tasks = [
+            DownloadTask(
+                f"{RESOURCE_BASE}/res/combat/effects/{quote(src)}",
+                root / "技能特效" / src,
+                f"技能特效 {src}（{labels.get(src, '')}）",
+                add_queue, optional=True,
+            )
+            for src in srcs
+        ]
+        self._launch_download(tasks, root)
+
+    def start_download(self, *_args) -> None:
+        if self.running:
+            return
+        root = self._prepare_root()
+        if root is None:
+            return
 
         tab_index = self.notebook.index(self.notebook.select())
         add_queue = bool(self.auto_queue_var.get())
@@ -11261,19 +12083,47 @@ class MaterialDownloadDialog(tk.Toplevel):
                     tasks, skin, folder, skin["name"], add_queue
                 )
         elif tab_index == 2:
-            ids = self._parse_ids(self.map_ids_var.get())
+            ids = [
+                iid for iid in self.skill_tree.selection()
+                if str(iid) in self.skills_by_id
+            ]
             if not ids:
                 messagebox.showinfo(
-                    "在线素材下载", "请输入地图编号，例如 103。", parent=self
+                    "在线素材下载", "请先在技能列表里选择至少一个技能。", parent=self
                 )
                 return
-            for mid in ids:
+            seen_src: set[str] = set()
+            for sid in ids:
+                skill = self.skills_by_id[str(sid)]
+                src = str(skill.get("src") or "").strip()
+                if not src or src in seen_src:
+                    continue
+                seen_src.add(src)
                 tasks.append(DownloadTask(
-                    f"{RESOURCE_BASE}/res/scene/{mid}/scene.swf",
-                    root / "地图" / mid / "scene.swf",
-                    f"地图 {mid} scene.swf", add_queue,
+                    f"{RESOURCE_BASE}/res/combat/effects/{quote(src)}",
+                    root / "技能特效" / src,
+                    f"{skill['name']} 技能特效 SWF", add_queue,
+                    optional=True,
                 ))
-        else:
+        elif tab_index == 3:
+            ids = [
+                iid for iid in self.map_tree.selection()
+                if str(iid) in self.maps_by_id
+            ]
+            for extra in self._parse_ids(self.map_ids_var.get()):
+                if extra not in ids:
+                    ids.append(extra)
+            if not ids:
+                messagebox.showinfo(
+                    "在线素材下载",
+                    "请在列表里选择地图，或手动输入地图编号（例如 103）。",
+                    parent=self,
+                )
+                return
+            self._pending_map_tasks = []
+            self._map_tasks(ids, root, add_queue)
+            tasks = self._pending_map_tasks
+        elif tab_index == 4:
             ids = [
                 iid for iid in self.npc_tree.selection()
                 if str(iid) in self.npcs_by_id
@@ -11301,20 +12151,51 @@ class MaterialDownloadDialog(tk.Toplevel):
                         root / "NPC" / nid / "preview.png",
                         f"{npc_name} 预览 PNG", False,
                     ))
+        else:
+            ids = [
+                iid for iid in self.other_tree.selection()
+                if str(iid) in self.other_by_id
+            ]
+            if not ids:
+                messagebox.showinfo(
+                    "在线素材下载", "请先在列表里选择至少一个素材。", parent=self
+                )
+                return
+            kind = self._other_type_kind()
+            for oid in ids:
+                item = self.other_by_id[str(oid)]
+                if kind == "talent":
+                    tname = str(item.get("name") or oid)
+                    folder = root / "天赋" / f"{int(oid):03d}{safe_name(tname)}"
+                    for suffix, label, keep in (
+                        ("_big.png", "大图 PNG", False),
+                        ("_small.png", "小图 PNG", False),
+                        ("_des.swf", "描述 SWF", add_queue),
+                    ):
+                        fname = f"{oid}{suffix}"
+                        tasks.append(DownloadTask(
+                            f"{RESOURCE_BASE}/res/talent/{fname}",
+                            folder / fname,
+                            f"{tname} 天赋{label}", keep,
+                            optional=(suffix == "_des.swf"),
+                        ))
+                elif kind == "equipment":
+                    fname = f"{item.get('type', '0')}_{oid}.png"
+                    tasks.append(DownloadTask(
+                        f"{RESOURCE_BASE}/res/combat/equipments/{fname}",
+                        root / "装备图标" / fname,
+                        f"{item.get('name', oid)} 装备图标 PNG", False,
+                    ))
+                else:
+                    src = str(item.get("src") or f"{oid}.swf")
+                    tasks.append(DownloadTask(
+                        f"{RESOURCE_BASE}/res/combat/weather/{quote(src)}",
+                        root / "战斗特效" / "weather" / src,
+                        f"{item.get('name', oid)} 天气特效 SWF", add_queue,
+                        optional=True,
+                    ))
 
-        if not tasks:
-            messagebox.showinfo("在线素材下载", "没有可下载的素材。", parent=self)
-            return
-
-        self.running = True
-        self.stop_event = threading.Event()
-        self.progress.configure(maximum=max(1, len(tasks)), value=0)
-        self.status_var.set(f"开始下载 {len(tasks)} 个文件…")
-        self.start_btn.configure(state="disabled")
-        self.stop_btn.configure(state="normal")
-        self.app.log(f"开始在线素材下载：{len(tasks)} 个文件 → {root}")
-        self.worker = MaterialDownloadWorker(self.app, self, tasks, self.stop_event)
-        self.worker.start()
+        self._launch_download(tasks, root)
 
     def stop_download(self) -> None:
         if self.running:
@@ -11424,6 +12305,14 @@ class MaterialDownloadDialog(tk.Toplevel):
             except Exception:
                 pass
             self._manual_npc_after = None
+        for attr in ("_skill_search_after", "_map_search_after", "_other_search_after"):
+            timer = getattr(self, attr, None)
+            if timer is not None:
+                try:
+                    self.after_cancel(timer)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
         self.app.material_dialog = None
         self.destroy()
 
