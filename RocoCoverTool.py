@@ -46,7 +46,7 @@ import tkinter as tk
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, CancelledError
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
@@ -62,10 +62,12 @@ from map_exporter import MapExporter, MapExportOptions, MapExportError
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.5.1"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 PRESETS_PATH = BASE_DIR / "presets.json"
+APP_ICON_ICO = BASE_DIR / "app_icon.ico"
+APP_ICON_PNG = BASE_DIR / "app_icon.png"
 CACHE_DIR = BASE_DIR / "cache"
 EXPORT_DIR = BASE_DIR / "导出"
 PREVIEW_DIR = CACHE_DIR / "preview"
@@ -194,6 +196,23 @@ class ToolTip:
             except Exception:
                 pass
             self._tip = None
+
+
+def apply_window_icon(window) -> None:
+    """给主窗口和对话框设置应用图标（Windows 优先 .ico）。"""
+    try:
+        if sys.platform == "win32" and APP_ICON_ICO.is_file():
+            window.iconbitmap(str(APP_ICON_ICO))
+            return
+    except Exception:
+        pass
+    try:
+        if APP_ICON_PNG.is_file():
+            img = tk.PhotoImage(master=window, file=str(APP_ICON_PNG))
+            window.iconphoto(True, img)
+            window._app_icon_photo = img
+    except Exception:
+        pass
 
 
 def make_check_indicator(master, checked: bool, disabled: bool = False) -> tk.PhotoImage:
@@ -2094,17 +2113,29 @@ class DownloadTask:
 
 
 class MaterialDownloadWorker(threading.Thread):
-    """后台下载素材文件并向界面发送进度事件。"""
+    """后台下载素材文件并向界面发送进度事件（并发 + 重试 + 跳过已存在）。"""
+
+    MAX_WORKERS = 4
+    MAX_RETRIES = 2
 
     def __init__(self, app, dialog, tasks: list[DownloadTask],
-                 stop_event: threading.Event):
+                 stop_event: threading.Event, skip_existing: bool = False):
         super().__init__(daemon=True)
         self.app = app
         self.dialog = dialog
         self.tasks = tasks
         self.stop_event = stop_event
+        self.skip_existing = bool(skip_existing)
 
-    def _download(self, task: DownloadTask) -> int:
+    @staticmethod
+    def _retryable(exc: Exception) -> bool:
+        if isinstance(exc, urllib.error.HTTPError):
+            return exc.code in (408, 425, 429) or exc.code >= 500
+        if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)):
+            return True
+        return False
+
+    def _download_once(self, task: DownloadTask) -> int:
         dest = task.dest
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(dest.name + ".part")
@@ -2121,6 +2152,8 @@ class MaterialDownloadWorker(threading.Thread):
                         break
                     fh.write(chunk)
                     size += len(chunk)
+            if self.stop_event.is_set():
+                raise RuntimeError("已取消")
             if size <= 0:
                 raise RuntimeError("服务器返回空文件")
             tmp.replace(dest)
@@ -2133,52 +2166,129 @@ class MaterialDownloadWorker(threading.Thread):
                 pass
             raise
 
+    def _process_task(self, task: DownloadTask):
+        dest = task.dest
+        if self.skip_existing and dest.is_file() and dest.stat().st_size > 0:
+            return "skipped", dest.stat().st_size, None
+        last_exc: Exception | None = None
+        for attempt in range(self.MAX_RETRIES + 1):
+            if self.stop_event.is_set():
+                return "canceled", 0, None
+            try:
+                size = self._download_once(task)
+                return "downloaded", size, None
+            except Exception as exc:
+                if isinstance(exc, RuntimeError) and str(exc) == "已取消":
+                    return "canceled", 0, None
+                last_exc = exc
+                if attempt >= self.MAX_RETRIES or not self._retryable(exc):
+                    break
+                if self.stop_event.wait(0.5 * (attempt + 1)):
+                    return "canceled", 0, None
+        return "failed", 0, last_exc
+
     def run(self) -> None:
         total = len(self.tasks)
         downloaded: list[Path] = []
         added: list[Path] = []
+        skipped: list[Path] = []
         failures: list[str] = []
+        failed_tasks: list[DownloadTask] = []
         canceled = False
-        for index, task in enumerate(self.tasks):
-            if self.stop_event.is_set():
-                canceled = True
-                break
+        completed = 0
+        if total == 0:
             self.app.post((
-                "material_progress", self.dialog, index, total,
-                f"正在下载 {index + 1}/{total}：{task.label}",
+                "material_done", self.dialog, True, False,
+                downloaded, added, failures, total, skipped, failed_tasks,
             ))
-            try:
-                size = self._download(task)
-            except Exception as exc:
-                if isinstance(exc, RuntimeError) and str(exc) == "已取消":
+            return
+        max_workers = min(self.MAX_WORKERS, total)
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            future_map: dict = {}
+            for task in self.tasks:
+                if self.stop_event.is_set():
                     canceled = True
                     break
-                if (task.optional and isinstance(exc, urllib.error.HTTPError)
-                        and exc.code == 404):
-                    self.app.post((
-                        "material_log",
-                        f"跳过（官方无此文件）：{task.label}",
-                    ))
+                fut = pool.submit(self._process_task, task)
+                future_map[fut] = task
+            pending = set(future_map)
+            while pending:
+                if self.stop_event.is_set():
+                    canceled = True
+                    for fut in list(pending):
+                        fut.cancel()
+                ready = [fut for fut in pending if fut.done()]
+                if not ready:
+                    time.sleep(0.04)
                     continue
-                failures.append(task.label)
-                self.app.post(("material_log", f"下载失败：{task.label}：{exc}"))
-                continue
-            downloaded.append(task.dest)
-            if task.add_to_queue:
-                added.append(task.dest)
-            self.app.post((
-                "material_log",
-                f"已下载：{task.dest}（{human_size(size)}）",
-            ))
-            self.app.post((
-                "material_progress", self.dialog, index + 1, total,
-                f"已完成 {index + 1}/{total}：{task.label}",
-            ))
+                for fut in ready:
+                    pending.discard(fut)
+                    task = future_map[fut]
+                    try:
+                        status, size, exc = fut.result()
+                    except CancelledError:
+                        canceled = True
+                        continue
+                    except Exception as exc:
+                        if isinstance(exc, RuntimeError) and str(exc) == "已取消":
+                            canceled = True
+                            continue
+                        status, size, exc = "failed", 0, exc
+                    if status == "canceled":
+                        canceled = True
+                        continue
+                    if status == "skipped":
+                        skipped.append(task.dest)
+                        if task.add_to_queue:
+                            added.append(task.dest)
+                        completed += 1
+                        self.app.post((
+                            "material_log", f"跳过已存在：{task.dest}",
+                        ))
+                        self.app.post((
+                            "material_progress", self.dialog, completed, total,
+                            f"跳过已存在 {completed}/{total}：{task.label}",
+                        ))
+                    elif status == "downloaded":
+                        downloaded.append(task.dest)
+                        if task.add_to_queue:
+                            added.append(task.dest)
+                        completed += 1
+                        self.app.post((
+                            "material_log",
+                            f"已下载：{task.dest}（{human_size(size)}）",
+                        ))
+                        self.app.post((
+                            "material_progress", self.dialog, completed, total,
+                            f"已完成 {completed}/{total}：{task.label}",
+                        ))
+                    else:
+                        completed += 1
+                        if (task.optional and isinstance(exc, urllib.error.HTTPError)
+                                and exc.code == 404):
+                            self.app.post((
+                                "material_log",
+                                f"跳过（官方无此文件）：{task.label}",
+                            ))
+                            self.app.post((
+                                "material_progress", self.dialog, completed, total,
+                                f"跳过 {completed}/{total}：{task.label}",
+                            ))
+                        else:
+                            failures.append(task.label)
+                            failed_tasks.append(task)
+                            self.app.post((
+                                "material_log", f"下载失败：{task.label}：{exc}",
+                            ))
+                            self.app.post((
+                                "material_progress", self.dialog, completed, total,
+                                f"失败 {completed}/{total}：{task.label}",
+                            ))
         if self.stop_event.is_set():
             canceled = True
         self.app.post((
             "material_done", self.dialog, True, canceled,
-            downloaded, added, failures, total,
+            downloaded, added, failures, total, skipped, failed_tasks,
         ))
 
 
@@ -2201,6 +2311,9 @@ class Config:
         "trim": True,
         "crop_mode": "raw",
         "last_dir": str(Path.home()),
+        "window_geometry": "",
+        "paned_sashes": [],
+        "log_collapsed": False,
     }
 
     def __init__(self):
@@ -5346,6 +5459,7 @@ class App(tk.Tk):
         super().__init__()
         set_dpi_awareness()
         self.title(f"{APP_TITLE} v{APP_VERSION}")
+        apply_window_icon(self)
         screen_w = self.winfo_screenwidth()
         screen_h = self.winfo_screenheight()
         win_w = min(1420, max(1024, screen_w - 80))
@@ -5357,6 +5471,7 @@ class App(tk.Tk):
         )
 
         self.cfg = Config()
+        self._apply_saved_geometry(screen_w, screen_h)
         self.tool = Toolchain(self.cfg)
         self.events: queue.Queue = queue.Queue()
 
@@ -5460,6 +5575,27 @@ class App(tk.Tk):
         self._drop_lock = threading.Lock()
         self._setup_drag_drop()
         self.after(150, self._poll_dropped_paths)
+
+    def _apply_saved_geometry(self, screen_w: int, screen_h: int) -> None:
+        saved = str(self.cfg.get("window_geometry") or "").strip()
+        if not saved:
+            return
+        m = re.match(r"^(\d+)x(\d+)([+-]\d+)([+-]\d+)$", saved)
+        if not m:
+            return
+        try:
+            w, h, x, y = (int(v) for v in m.groups())
+        except Exception:
+            return
+        min_w = min(1120, max(960, screen_w - 140))
+        min_h = min(720, max(620, screen_h - 140))
+        w = max(min_w, min(w, screen_w))
+        h = max(min_h, min(h, screen_h))
+        if x > screen_w - 120 or x < -w + 120:
+            x = max(0, (screen_w - w) // 2)
+        if y > screen_h - 80 or y < 0:
+            y = max(0, (screen_h - h) // 2)
+        self.geometry(f"{w}x{h}+{x}+{y}")
 
     # -- 拖拽导入 -----------------------------------------------------
 
@@ -6012,6 +6148,7 @@ class App(tk.Tk):
 
         paned = ttk.Panedwindow(self, orient="horizontal")
         paned.grid(row=1, column=0, sticky="nsew", padx=12, pady=2)
+        self.paned = paned
 
         left = ttk.Frame(paned)
         middle = ttk.Frame(paned)
@@ -6031,6 +6168,8 @@ class App(tk.Tk):
         self.bind("<Control-f>", lambda _e: self.add_folder())
         self.bind("<Left>", lambda _e: self._step_frame(-1))
         self.bind("<Right>", lambda _e: self._step_frame(1))
+        self.bind("<space>", self._on_space_key)
+        self.bind("<Escape>", self._clear_anim_filter)
         self.bind("<Control-plus>", lambda _e: self.preview_view.zoom_in())
         self.bind("<Control-equal>", lambda _e: self.preview_view.zoom_in())
         self.bind("<Control-minus>", lambda _e: self.preview_view.zoom_out())
@@ -6044,12 +6183,46 @@ class App(tk.Tk):
         self.bind("<Control-bracketleft>", lambda _e: self._set_range_boundary("start"))
         self.bind("<Control-bracketright>", lambda _e: self._set_range_boundary("end"))
 
+    def _on_space_key(self, _event=None):
+        try:
+            widget = self.focus_get()
+        except Exception:
+            widget = None
+        if isinstance(widget, (
+            tk.Entry, ttk.Entry, tk.Text, tk.Spinbox, ttk.Spinbox,
+            ttk.Combobox, ttk.Button, tk.Button, ttk.Checkbutton,
+        )):
+            return None
+        if self.playing or self.play_ready:
+            self.toggle_play()
+            return "break"
+        return None
+
+    def _clear_anim_filter(self, _event=None):
+        if self.filter_var.get():
+            self.filter_var.set("")
+            self.status_var.set("已清空筛选")
+            return "break"
+        return None
+
     def _set_sashes(self, paned) -> None:
         try:
             width = paned.winfo_width()
             if width <= 100:
                 self.after(300, lambda: self._set_sashes(paned))
                 return
+            saved = self.cfg.get("paned_sashes")
+            if isinstance(saved, (list, tuple)) and len(saved) == 2:
+                try:
+                    a, b = float(saved[0]), float(saved[1])
+                    if 0.08 < a < b - 0.08 and b < 0.94:
+                        left = max(240, int(width * a))
+                        mid_end = max(left + 250, min(width - 380, int(width * b)))
+                        paned.sashpos(0, left)
+                        paned.sashpos(1, mid_end)
+                        return
+                except Exception:
+                    pass
             left = min(340, max(285, int(width * 0.23)))
             mid_end = min(
                 width - 500,
@@ -6288,6 +6461,7 @@ class App(tk.Tk):
         self.queue_tree.bind("<Double-1>", self._on_queue_double_click)
         self.queue_tree.bind("<<TreeviewSelect>>", self._on_queue_select)
         self.queue_tree.bind("<Button-3>", self._show_queue_menu)
+        self.queue_tree.bind("<Delete>", self._on_queue_delete_key)
 
         self.queue_empty = tk.Label(
             list_box,
@@ -6356,6 +6530,9 @@ class App(tk.Tk):
                 label="打开所在文件夹",
                 command=lambda j=job: self._open_path(j.path.parent),
             )
+            menu.add_command(
+                label="从队列移除（Delete）", command=self.remove_selected_jobs,
+            )
             menu.add_separator()
         menu.add_command(label="批量解包", command=self.start_batch_extract)
         menu.add_command(label="清空队列", command=self.clear_queue)
@@ -6384,6 +6561,12 @@ class App(tk.Tk):
         ttk.Entry(top, textvariable=self.filter_var, width=18).pack(
             side="left", fill="x", expand=True
         )
+        filter_clear_btn = ttk.Button(
+            top, text="×", width=2, style="Link.TButton",
+            command=self._clear_anim_filter,
+        )
+        filter_clear_btn.pack(side="left", padx=(2, 0))
+        ToolTip(filter_clear_btn, "清空筛选（Esc）")
 
         list_box = ttk.Frame(frame)
         list_box.grid(row=2, column=0, sticky="nsew")
@@ -6660,7 +6843,7 @@ class App(tk.Tk):
         self.export_progress.grid(row=7, column=0, sticky="ew", pady=(6, 0))
 
     def _build_log_pane(self) -> None:
-        self._log_collapsed = False
+        self._log_collapsed = bool(self.cfg.get("log_collapsed", False))
         frame = ttk.LabelFrame(self, text="运行日志", padding=(8, 2, 8, 6))
         frame.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 4))
         frame.columnconfigure(0, weight=1)
@@ -6668,10 +6851,17 @@ class App(tk.Tk):
         head = ttk.Frame(frame)
         head.grid(row=0, column=0, sticky="ew")
         head.columnconfigure(0, weight=1)
+        ttk.Button(
+            head, text="清空", style="Link.TButton", command=self.clear_log,
+        ).grid(row=0, column=1, sticky="e", padx=(0, 2))
+        ttk.Button(
+            head, text="复制", style="Link.TButton", command=self.copy_log,
+        ).grid(row=0, column=2, sticky="e", padx=(0, 2))
         self.log_toggle_btn = ttk.Button(
-            head, text="收起", style="Link.TButton", command=self._toggle_log,
+            head, text="展开" if self._log_collapsed else "收起",
+            style="Link.TButton", command=self._toggle_log,
         )
-        self.log_toggle_btn.grid(row=0, column=1, sticky="e")
+        self.log_toggle_btn.grid(row=0, column=3, sticky="e")
 
         self.log_text = ScrolledText(
             frame, height=4, wrap="word", state="disabled",
@@ -6680,6 +6870,8 @@ class App(tk.Tk):
             highlightbackground=UI_BORDER, padx=8, pady=5,
         )
         self.log_text.grid(row=1, column=0, sticky="ew", pady=(2, 0))
+        if self._log_collapsed:
+            self.log_text.grid_remove()
 
         status = ttk.Frame(self, padding=(12, 4, 12, 6))
         status.grid(row=3, column=0, sticky="ew")
@@ -6702,6 +6894,30 @@ class App(tk.Tk):
         else:
             self.log_text.grid()
             self.log_toggle_btn.configure(text="收起")
+
+    def copy_log(self) -> None:
+        try:
+            text = self.log_text.get("1.0", "end-1c").strip()
+        except Exception:
+            return
+        if not text:
+            self.status_var.set("运行日志为空")
+            return
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.status_var.set("已复制运行日志")
+        except Exception:
+            pass
+
+    def clear_log(self) -> None:
+        try:
+            self.log_text.configure(state="normal")
+            self.log_text.delete("1.0", "end")
+            self.log_text.configure(state="disabled")
+            self.status_var.set("已清空运行日志")
+        except Exception:
+            pass
 
     # -- 队列 ---------------------------------------------------------
 
@@ -6831,6 +7047,57 @@ class App(tk.Tk):
         self._update_output_hint()
         self.refresh_queue_summary()
         self.log("已清空队列（缓存文件仍保留）")
+
+    def _on_queue_delete_key(self, _event=None):
+        self.remove_selected_jobs()
+        return "break"
+
+    def remove_selected_jobs(self) -> None:
+        if self.busy:
+            return
+        selection = list(self.queue_tree.selection())
+        if not selection:
+            return
+        removed = 0
+        current_removed = False
+        for iid in selection:
+            job = self.jobs.pop(iid, None)
+            if job is None:
+                continue
+            try:
+                self.job_order.remove(job)
+            except ValueError:
+                pass
+            try:
+                self.queue_tree.delete(iid)
+            except Exception:
+                pass
+            if job is self.current_job:
+                current_removed = True
+            removed += 1
+        if not removed:
+            return
+        if current_removed:
+            self._reset_playback()
+            self.current_job = None
+            self.current_anim = None
+            self.current_frame_index = 0
+            self.anim_tree.delete(*self.anim_tree.get_children())
+            self.anim_map = {}
+            self.anim_count_var.set("未加载文件")
+            self.frame_info_var.set("—")
+            self.estimate_var.set("预计尺寸：—")
+            self.preview_photo = None
+            self.range_enabled_var.set(False)
+            self.range_start_var.set(1)
+            self.range_end_var.set(1)
+            self.preview_view.set_message("单击已解包行预览，未解包时双击解析")
+            self._update_anim_empty()
+            self._update_favorite_button()
+            self._update_output_hint()
+        self.refresh_queue_summary()
+        self.log(f"已从队列移除 {removed} 个文件")
+        self.status_var.set(f"已移除 {removed} 个文件")
 
     def _on_queue_select(self, _event=None) -> None:
         if self.busy:
@@ -9666,7 +9933,8 @@ class App(tk.Tk):
             if self._dialog_alive(dialog):
                 dialog.on_preview(kind_name, token, path, error)
         elif kind == "material_done":
-            _, dialog, ok, canceled, paths, added, failures, total = event
+            (_, dialog, ok, canceled, paths, added, failures, total,
+             skipped, failed_tasks) = event
             for path in added:
                 try:
                     path_obj = Path(path)
@@ -9677,11 +9945,15 @@ class App(tk.Tk):
             self.refresh_queue_summary()
             self.log(
                 f"在线素材下载结束：成功 {len(paths)}/{total}"
+                + (f"，跳过已存在 {len(skipped)}" if skipped else "")
                 + ("（已停止）" if canceled else "")
                 + (f"，失败 {len(failures)}" if failures else "")
             )
             if self._dialog_alive(dialog):
-                dialog.on_done(ok, canceled, paths, added, failures, total)
+                dialog.on_done(
+                    ok, canceled, paths, added, failures, total,
+                    skipped, failed_tasks,
+                )
         elif kind == "fla_heartbeat":
             self.status_var.set(event[1])
         elif kind == "fla_done":
@@ -9709,6 +9981,22 @@ class App(tk.Tk):
         self.cfg.set("source_subdir", self.source_subdir_var.get().strip() or "导出")
         self.cfg.set("target_size", self._parse_target(silent=True) or self.cfg.get("target_size"))
         self.cfg.set("crop_mode", self._crop_mode())
+        try:
+            if self.state() == "normal":
+                self.cfg.set("window_geometry", self.geometry())
+        except Exception:
+            pass
+        try:
+            paned = getattr(self, "paned", None)
+            if paned is not None:
+                width = paned.winfo_width()
+                if width > 100:
+                    s0 = max(0, min(width, paned.sashpos(0))) / width
+                    s1 = max(0, min(width, paned.sashpos(1))) / width
+                    self.cfg.set("paned_sashes", [round(s0, 4), round(s1, 4)])
+        except Exception:
+            pass
+        self.cfg.set("log_collapsed", bool(getattr(self, "_log_collapsed", False)))
         self.cfg.save()
         self.destroy()
 
@@ -9745,6 +10033,8 @@ class UniformCropWorker(threading.Thread):
 class UniformCropDialog(tk.Toplevel):
     def __init__(self, app, anim: SpriteAnimation):
         super().__init__(app)
+        apply_window_icon(self)
+        self.configure(bg=UI_BG)
         self.app = app
         self.anim = anim
         self.crop = None
@@ -9857,6 +10147,8 @@ class FrameOverviewDialog(tk.Toplevel):
                  frames: list[tk.PhotoImage], current: int,
                  paths: list[str] | None = None):
         super().__init__(app)
+        apply_window_icon(self)
+        self.configure(bg=UI_BG)
         self.app = app
         self.anim = anim
         self.frames = frames
@@ -9870,7 +10162,7 @@ class FrameOverviewDialog(tk.Toplevel):
         self.transient(app)
         self.configure(bg="#202020")
 
-        header = ttk.Frame(self, padding=(10, 8))
+        header = ttk.Frame(self, padding=(14, 12))
         header.pack(fill="x")
         ttk.Label(
             header, text=f"{anim.display_name} · {len(frames)} 帧",
@@ -10012,6 +10304,8 @@ class AssetPackDialog(tk.Toplevel):
                  all_named: int, cached_jobs: int, current_total: int = 0,
                  all_total: int = 0):
         super().__init__(app)
+        apply_window_icon(self)
+        self.configure(bg=UI_BG)
         self.app = app
         self.result: dict | None = None
         self.title("批量素材包")
@@ -10027,7 +10321,7 @@ class AssetPackDialog(tk.Toplevel):
         self.size_var = tk.StringVar(value="2048")
         self.filters_var = tk.BooleanVar(value=False)
 
-        body = ttk.Frame(self, padding=12)
+        body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=1)
 
@@ -10097,7 +10391,7 @@ class AssetPackDialog(tk.Toplevel):
         buttons = ttk.Frame(body)
         buttons.grid(row=9, column=0, sticky="ew", pady=(10, 0))
         ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
-        ttk.Button(buttons, text="开始导出", command=self._ok).pack(
+        ttk.Button(buttons, text="开始导出", style="Accent.TButton", command=self._ok).pack(
             side="right", padx=6
         )
 
@@ -10158,6 +10452,8 @@ class GlobalSearchDialog(tk.Toplevel):
 
     def __init__(self, app):
         super().__init__(app)
+        apply_window_icon(self)
+        self.configure(bg=UI_BG)
         self.app = app
         self.records: dict[str, dict] = {}
         self.index = app.load_or_build_search_index()
@@ -10166,7 +10462,7 @@ class GlobalSearchDialog(tk.Toplevel):
         self.minsize(760, 460)
         self.transient(app)
 
-        top = ttk.Frame(self, padding=(10, 8))
+        top = ttk.Frame(self, padding=(14, 12))
         top.pack(fill="x")
         ttk.Label(top, text="搜索：").pack(side="left")
         self.query_var = tk.StringVar()
@@ -10182,7 +10478,7 @@ class GlobalSearchDialog(tk.Toplevel):
             top, textvariable=self.count_var, foreground="#666",
         ).pack(side="right", padx=(8, 0))
 
-        body = ttk.Frame(self, padding=(10, 0, 10, 8))
+        body = ttk.Frame(self, padding=(14, 0, 14, 10))
         body.pack(fill="both", expand=True)
         body.rowconfigure(0, weight=1)
         body.columnconfigure(0, weight=1)
@@ -10208,11 +10504,11 @@ class GlobalSearchDialog(tk.Toplevel):
         self.tree.bind("<Double-1>", lambda _e: self._jump())
         self.tree.bind("<Return>", lambda _e: self._jump())
 
-        buttons = ttk.Frame(self, padding=(10, 0, 10, 10))
+        buttons = ttk.Frame(self, padding=(14, 0, 14, 12))
         buttons.pack(fill="x")
         ttk.Button(buttons, text="关闭", command=self.destroy).pack(side="right")
         ttk.Button(
-            buttons, text="跳到选中动画", command=self._jump,
+            buttons, text="跳到选中动画", style="Accent.TButton", command=self._jump,
         ).pack(side="right", padx=6)
 
         self.refresh()
@@ -10319,6 +10615,8 @@ class FavoritesDialog(tk.Toplevel):
 
     def __init__(self, app):
         super().__init__(app)
+        apply_window_icon(self)
+        self.configure(bg=UI_BG)
         self.app = app
         self.records: dict[str, dict] = {}
         self.title(f"收藏夹 · {len(app.favorites)} 帧")
@@ -10327,14 +10625,14 @@ class FavoritesDialog(tk.Toplevel):
         self.transient(app)
         self.grab_set()
 
-        header = ttk.Frame(self, padding=(10, 8))
+        header = ttk.Frame(self, padding=(14, 12))
         header.pack(fill="x")
         ttk.Label(
             header, text="单击选中 · 双击跳转；导出的收藏帧会放在各资源的「收藏帧」目录。",
             foreground="#666",
         ).pack(side="left")
 
-        body = ttk.Frame(self, padding=(10, 0, 10, 8))
+        body = ttk.Frame(self, padding=(14, 0, 14, 10))
         body.pack(fill="both", expand=True)
         body.rowconfigure(0, weight=1)
         body.columnconfigure(0, weight=1)
@@ -10357,11 +10655,11 @@ class FavoritesDialog(tk.Toplevel):
         self.tree.configure(yscrollcommand=ysb.set)
         self.tree.bind("<Double-1>", lambda _e: self._jump())
 
-        buttons = ttk.Frame(self, padding=(10, 0, 10, 10))
+        buttons = ttk.Frame(self, padding=(14, 0, 14, 12))
         buttons.pack(fill="x")
         ttk.Button(buttons, text="关闭", command=self.destroy).pack(side="right")
         ttk.Button(
-            buttons, text="导出全部收藏帧", command=self._export_all,
+            buttons, text="导出全部收藏帧", style="Accent.TButton", command=self._export_all,
         ).pack(side="right", padx=6)
         ttk.Button(buttons, text="移除选中", command=self._remove).pack(
             side="left", padx=(0, 6)
@@ -10428,6 +10726,8 @@ class LayeredVectorDialog(tk.Toplevel):
 
     def __init__(self, app, anim: SpriteAnimation):
         super().__init__(app)
+        apply_window_icon(self)
+        self.configure(bg=UI_BG)
         self.app = app
         self.result: str | None = None
         self.title("导出分层矢量")
@@ -10462,7 +10762,7 @@ class LayeredVectorDialog(tk.Toplevel):
         buttons = ttk.Frame(body)
         buttons.grid(row=5, column=0, sticky="ew", pady=(12, 0))
         ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
-        ttk.Button(buttons, text="继续", command=self._ok).pack(
+        ttk.Button(buttons, text="继续", style="Accent.TButton", command=self._ok).pack(
             side="right", padx=6
         )
 
@@ -10484,6 +10784,8 @@ class ContactSheetDialog(tk.Toplevel):
     def __init__(self, app, anim: SpriteAnimation, count: int,
                  out_dir: Path, range_text: str):
         super().__init__(app)
+        apply_window_icon(self)
+        self.configure(bg=UI_BG)
         self.app = app
         self.result: dict | None = None
         self.title("导出帧接触表")
@@ -10496,7 +10798,7 @@ class ContactSheetDialog(tk.Toplevel):
         self.bg_var = tk.StringVar(value=self.BACKGROUNDS[0][0])
         self.labels_var = tk.BooleanVar(value=True)
 
-        body = ttk.Frame(self, padding=12)
+        body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
         body.columnconfigure(1, weight=1)
 
@@ -10539,7 +10841,7 @@ class ContactSheetDialog(tk.Toplevel):
         buttons = ttk.Frame(body)
         buttons.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(12, 0))
         ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
-        ttk.Button(buttons, text="开始导出", command=self._ok).pack(
+        ttk.Button(buttons, text="开始导出", style="Accent.TButton", command=self._ok).pack(
             side="right", padx=6
         )
 
@@ -10559,6 +10861,8 @@ class PsdDialog(tk.Toplevel):
     def __init__(self, app, anim: SpriteAnimation, out_dir: Path,
                  layer_count: int):
         super().__init__(app)
+        apply_window_icon(self)
+        self.configure(bg=UI_BG)
         self.app = app
         self.result: dict | None = None
         self.title("导出多图层 PSD")
@@ -10573,7 +10877,7 @@ class PsdDialog(tk.Toplevel):
         self.main_only_var = tk.BooleanVar(value=False)
         self.crop_to_content_var = tk.BooleanVar(value=True)
 
-        body = ttk.Frame(self, padding=12)
+        body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
         body.columnconfigure(1, weight=1)
 
@@ -10617,7 +10921,7 @@ class PsdDialog(tk.Toplevel):
         buttons = ttk.Frame(body)
         buttons.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
-        ttk.Button(buttons, text="开始导出", command=self._ok).pack(side="right", padx=6)
+        ttk.Button(buttons, text="开始导出", style="Accent.TButton", command=self._ok).pack(side="right", padx=6)
 
     def _ok(self) -> None:
         try:
@@ -10653,6 +10957,8 @@ class MovDialog(tk.Toplevel):
     def __init__(self, app, anim: SpriteAnimation, out_dir: Path,
                  default_fps: float, frame_range: tuple[int, int] | None = None):
         super().__init__(app)
+        apply_window_icon(self)
+        self.configure(bg=UI_BG)
         self.app = app
         self.anim = anim
         self.out_dir = Path(out_dir)
@@ -10669,7 +10975,7 @@ class MovDialog(tk.Toplevel):
         self.quality_var = tk.StringVar(value=self.QUALITIES[2][0])
         self.filters_var = tk.BooleanVar(value=True)
 
-        body = ttk.Frame(self, padding=12)
+        body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
         body.columnconfigure(1, weight=1)
 
@@ -10729,7 +11035,7 @@ class MovDialog(tk.Toplevel):
         buttons = ttk.Frame(body)
         buttons.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
-        ttk.Button(buttons, text="开始导出", command=self._ok).pack(side="right", padx=6)
+        ttk.Button(buttons, text="开始导出", style="Accent.TButton", command=self._ok).pack(side="right", padx=6)
 
     def _ok(self) -> None:
         try:
@@ -10795,6 +11101,8 @@ class MapExportDialog(tk.Toplevel):
                  default_out_dir: Path | None = None,
                  initial_dir: str | None = None):
         super().__init__(app)
+        apply_window_icon(self)
+        self.configure(bg=UI_BG)
         self.app = app
         self.initial_dir = initial_dir or str(Path.home())
         self._auto_out_dir = str(default_out_dir) if default_out_dir else ""
@@ -10830,7 +11138,7 @@ class MapExportDialog(tk.Toplevel):
         self.codec_var = tk.StringVar(value=self.CODECS[0][0])
         self.hint_var = tk.StringVar(value="")
 
-        body = ttk.Frame(self, padding=12)
+        body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
         body.columnconfigure(1, weight=1)
 
@@ -10918,7 +11226,7 @@ class MapExportDialog(tk.Toplevel):
         buttons = ttk.Frame(body)
         buttons.grid(row=10, column=0, columnspan=3, sticky="ew", pady=(12, 0))
         ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
-        ttk.Button(buttons, text="开始导出", command=self._ok).pack(side="right", padx=6)
+        ttk.Button(buttons, text="开始导出", style="Accent.TButton", command=self._ok).pack(side="right", padx=6)
 
     def _on_size_change(self, _event=None):
         custom = self.size_var.get() == "自定义"
@@ -11018,11 +11326,31 @@ class MaterialDownloadDialog(tk.Toplevel):
     """在线素材下载：官方 CDN 的宠物动作 / 待机 SWF、图标、地图场景、NPC。"""
 
     MAX_LIST_ROWS = 400
+    CONFIRM_DOWNLOAD_THRESHOLD = 20
     PREVIEW_W = 260
     PREVIEW_H = 230
+    SORT_LABELS = {
+        "pet": {
+            "id": "编号", "name": "名称", "skins": "皮肤",
+            "src": "动作 SWF", "icon": "图标 PNG",
+        },
+        "skin": {
+            "id": "皮肤编号", "name": "皮肤名称", "pet": "对应宠物",
+            "src": "动作 SWF", "icon": "图标 PNG",
+        },
+        "skill": {
+            "id": "技能编号", "name": "技能名称", "property": "属性",
+            "power": "威力", "pp": "PP", "type": "类型", "src": "特效文件",
+        },
+        "map": {"id": "地图编号", "name": "场景名称", "bgm": "背景音乐"},
+        "npc": {"id": "NPC 编号", "name": "名称", "remark": "备注"},
+        "other": {"id": "编号", "name": "名称", "meta": "类型", "desc": "说明"},
+    }
 
     def __init__(self, app):
         super().__init__(app)
+        apply_window_icon(self)
+        self.configure(bg=UI_BG)
         self.app = app
         self.pets: list[dict] = []
         self.pets_by_id: dict[str, dict] = {}
@@ -11041,6 +11369,9 @@ class MaterialDownloadDialog(tk.Toplevel):
         self.other_items: list[dict] = []
         self.other_by_id: dict[str, dict] = {}
         self._pending_map_tasks: list[DownloadTask] = []
+        self._last_root: Path | None = None
+        self._last_failed_tasks: list[DownloadTask] = []
+        self._result_dialog: DownloadResultDialog | None = None
         self._catalog_snapshot: dict | None = None
         self.worker: MaterialDownloadWorker | None = None
         self.catalog_worker: threading.Thread | None = None
@@ -11058,6 +11389,8 @@ class MaterialDownloadDialog(tk.Toplevel):
 
         self._preview_panels: dict[str, dict] = {}
         self._preview_after: str | None = None
+        self._preview_debounce_after: str | None = None
+        self._preview_inflight: dict[str, int] = {}
 
         self.title("在线素材下载")
         self.configure(bg=UI_BG)
@@ -11082,6 +11415,7 @@ class MaterialDownloadDialog(tk.Toplevel):
             value=str(app.cfg.get("download_dir") or default_material_dir())
         )
         self.auto_queue_var = tk.BooleanVar(value=True)
+        self.skip_existing_var = tk.BooleanVar(value=True)
         self.pet_action_var = tk.BooleanVar(value=True)
         self.pet_preview_var = tk.BooleanVar(value=True)
         self.pet_icon_var = tk.BooleanVar(value=False)
@@ -11098,6 +11432,11 @@ class MaterialDownloadDialog(tk.Toplevel):
         self.other_type_var = tk.StringVar(value="天赋素材")
         self.map_ids_var = tk.StringVar()
         self.npc_ids_var = tk.StringVar()
+        self.pet_quick_var = tk.StringVar(value="all")
+        self.skill_quick_var = tk.StringVar(value="all")
+        self.map_quick_var = tk.StringVar(value="all")
+        self.npc_quick_var = tk.StringVar(value="all")
+        self._sort_state: dict[str, tuple[str, bool]] = {}
         self.count_var = tk.StringVar(value="宠物列表加载中…")
         self.skin_count_var = tk.StringVar(value="皮肤列表加载中…")
         self.skill_count_var = tk.StringVar(value="技能列表加载中…")
@@ -11124,6 +11463,8 @@ class MaterialDownloadDialog(tk.Toplevel):
         self.npc_search_var.trace_add("write", self._on_npc_search_changed)
         self.other_search_var.trace_add("write", self._on_other_search_changed)
         self.npc_ids_var.trace_add("write", self._on_manual_npc_changed)
+        self.map_ids_var.trace_add("write", self._on_manual_map_changed)
+        self.pet_skins_var.trace_add("write", lambda *_: self._update_start_button())
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.bind("<Control-f>", self._focus_current_search)
         self.bind("<F5>", lambda _e: self.refresh_all_lists())
@@ -11221,6 +11562,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         self._build_bottom(outer)
         self._update_nav_style()
         self._update_nav_counts()
+        self._update_start_button()
 
     def _focus_current_search(self, _event=None):
         try:
@@ -11325,6 +11667,154 @@ class MaterialDownloadDialog(tk.Toplevel):
         for iid in tree.selection():
             tree.selection_remove(iid)
 
+    def _add_search_control(self, parent, var, width: int = 26):
+        entry = ttk.Entry(parent, textvariable=var, width=width)
+        entry.pack(side="left", padx=(4, 2))
+        clear_btn = ttk.Button(
+            parent, text="×", width=2, style="Link.TButton",
+            command=lambda v=var: v.set(""),
+        )
+        clear_btn.pack(side="left", padx=(0, 8))
+        ToolTip(clear_btn, "清空搜索")
+        return entry
+
+    def _add_select_controls(self, parent, tree) -> None:
+        ttk.Button(
+            parent, text="取消选择", style="Link.TButton",
+            command=lambda t=tree: self._clear_tree_selection(t),
+        ).pack(side="right")
+        ttk.Button(
+            parent, text="全选当前", style="Link.TButton",
+            command=lambda t=tree: self._select_all_tree(t),
+        ).pack(side="right", padx=(0, 6))
+
+    @staticmethod
+    def _num_key(value):
+        try:
+            return (0, float(value))
+        except Exception:
+            return (1, str(value or "").casefold())
+
+    @staticmethod
+    def _text_key(value):
+        return str(value or "").casefold()
+
+    def _tree_for_kind(self, kind: str):
+        return {
+            "pet": getattr(self, "pet_tree", None),
+            "skin": getattr(self, "skin_tree", None),
+            "skill": getattr(self, "skill_tree", None),
+            "map": getattr(self, "map_tree", None),
+            "npc": getattr(self, "npc_tree", None),
+            "other": getattr(self, "other_tree", None),
+        }.get(kind)
+
+    def _refresh_for_kind(self, kind: str) -> None:
+        {
+            "pet": self._refresh_pet_list,
+            "skin": self._refresh_skin_list,
+            "skill": self._refresh_skill_list,
+            "map": self._refresh_map_list,
+            "npc": self._refresh_npc_list,
+            "other": self._refresh_other_list,
+        }[kind]()
+
+    def _sort_key_for(self, kind: str, column: str, item: dict):
+        if kind == "pet":
+            if column == "id":
+                return self._num_key(item.get("id"))
+            if column == "name":
+                return self._text_key(item.get("name"))
+            if column == "skins":
+                return (len(self._pet_skins(str(item.get("id") or ""))),
+                        self._num_key(item.get("id")))
+            return self._text_key(item.get(column))
+        if kind == "skin":
+            if column == "id":
+                return self._num_key(item.get("id"))
+            if column == "name":
+                return self._text_key(item.get("name"))
+            if column == "pet":
+                pet = self.pets_by_id.get(str(item.get("pet_id") or ""), {})
+                return self._text_key(pet.get("name"))
+            return self._text_key(item.get(column))
+        if kind == "skill":
+            if column == "id":
+                return self._num_key(item.get("id"))
+            if column in ("power", "pp"):
+                try:
+                    return (0, float(item.get(column)))
+                except Exception:
+                    return (1, 0.0)
+            return self._text_key(item.get(column))
+        if kind == "map":
+            if column == "id":
+                return self._num_key(item.get("id"))
+            if column == "name":
+                return self._text_key(item.get("name"))
+            return self._text_key(item.get("bgm_text"))
+        if kind == "npc":
+            if column == "id":
+                return self._num_key(item.get("id"))
+            if column == "name":
+                return self._text_key(item.get("name") or "（未命名）")
+            return self._text_key(item.get("remark"))
+        if kind == "other":
+            if column == "id":
+                return self._num_key(item.get("id"))
+            if column == "name":
+                return self._text_key(item.get("name"))
+            if column == "meta":
+                sub = item.get("kind")
+                if sub == "equipment":
+                    return self._text_key(item.get("type_label"))
+                if sub == "weather":
+                    return self._text_key("天气")
+                return self._text_key("天赋")
+            return self._text_key(item.get("description"))
+        return ""
+
+    def _apply_list_sort(self, kind: str, items: list[dict]) -> list[dict]:
+        state = self._sort_state.get(kind)
+        if not state or not items:
+            return items
+        column, reverse = state
+        try:
+            return sorted(
+                items,
+                key=lambda item: self._sort_key_for(kind, column, item),
+                reverse=reverse,
+            )
+        except TypeError:
+            return items
+
+    def _update_sort_headings(self, kind: str) -> None:
+        tree = self._tree_for_kind(kind)
+        if tree is None:
+            return
+        state = self._sort_state.get(kind)
+        for col, base in self.SORT_LABELS.get(kind, {}).items():
+            suffix = ""
+            if state and state[0] == col:
+                suffix = " ▼" if state[1] else " ▲"
+            try:
+                tree.heading(col, text=base + suffix)
+            except tk.TclError:
+                pass
+
+    def _sort_list_by(self, kind: str, column: str) -> None:
+        previous = self._sort_state.get(kind)
+        if previous and previous[0] == column:
+            reverse = not previous[1]
+        else:
+            reverse = False
+        self._sort_state[kind] = (column, reverse)
+        self._update_sort_headings(kind)
+        self._refresh_for_kind(kind)
+
+    def _on_manual_map_changed(self, *_args) -> None:
+        self._update_selection_status()
+
     def _build_pet_tab(self, notebook) -> None:
         tab = ttk.Frame(notebook, padding=(16, 12))
         notebook.add(tab, text="宠物素材")
@@ -11334,9 +11824,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         top = ttk.Frame(tab)
         top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         ttk.Label(top, text="搜索：").pack(side="left")
-        ttk.Entry(top, textvariable=self.search_var, width=26).pack(
-            side="left", padx=(4, 8)
-        )
+        self._add_search_control(top, self.search_var, 26)
         ttk.Label(
             top, text="单击预览 · Ctrl / Shift 多选 · Ctrl+A 全选",
             foreground="#666",
@@ -11360,7 +11848,7 @@ class MaterialDownloadDialog(tk.Toplevel):
             ("src", "动作 SWF", 132, "w"),
             ("icon", "图标 PNG", 132, "w"),
         ):
-            self.pet_tree.heading(key, text=text)
+            self.pet_tree.heading(key, text=text, command=lambda k=key: self._sort_list_by("pet", k))
             self.pet_tree.column(
                 key, width=width, anchor=anchor, stretch=(key == "name")
             )
@@ -11374,6 +11862,7 @@ class MaterialDownloadDialog(tk.Toplevel):
             "<Control-a>", lambda _e, t=self.pet_tree: self._select_all_tree(t)
         )
         self._build_preview_panel(body, "pet")
+        self._add_select_controls(top, self.pet_tree)
 
         opts = ttk.Frame(tab)
         opts.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
@@ -11390,9 +11879,17 @@ class MaterialDownloadDialog(tk.Toplevel):
         ttk.Checkbutton(
             opts, text="同时下载对应皮肤（若有）", variable=self.pet_skins_var
         ).pack(side="left")
-        ttk.Label(tab, textvariable=self.count_var, foreground="#666").grid(
-            row=3, column=0, columnspan=2, sticky="w", pady=(4, 0)
-        )
+        quick = ttk.Frame(tab)
+        quick.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Label(quick, text="快速筛选：", style="Muted.TLabel").pack(side="left")
+        for text, value in (("全部", "all"), ("有皮肤", "skins"), ("有图标", "icon")):
+            ttk.Radiobutton(
+                quick, text=text, variable=self.pet_quick_var, value=value,
+                command=self._refresh_pet_list,
+            ).pack(side="left", padx=(4, 0))
+        ttk.Label(
+            quick, textvariable=self.count_var, foreground="#666",
+        ).pack(side="right")
 
     def _build_skin_tab(self, notebook) -> None:
         tab = ttk.Frame(notebook, padding=(16, 12))
@@ -11403,9 +11900,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         top = ttk.Frame(tab)
         top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         ttk.Label(top, text="搜索：").pack(side="left")
-        ttk.Entry(top, textvariable=self.skin_search_var, width=26).pack(
-            side="left", padx=(4, 8)
-        )
+        self._add_search_control(top, self.skin_search_var, 26)
         ttk.Label(
             top, text="单击预览 · 按皮肤名 / 宠物名 / 编号搜索 · Ctrl+A 全选",
             foreground="#666",
@@ -11429,7 +11924,7 @@ class MaterialDownloadDialog(tk.Toplevel):
             ("src", "动作 SWF", 130, "w"),
             ("icon", "图标 PNG", 130, "w"),
         ):
-            self.skin_tree.heading(key, text=text)
+            self.skin_tree.heading(key, text=text, command=lambda k=key: self._sort_list_by("skin", k))
             self.skin_tree.column(
                 key, width=width, anchor=anchor, stretch=(key == "name")
             )
@@ -11443,6 +11938,7 @@ class MaterialDownloadDialog(tk.Toplevel):
             "<Control-a>", lambda _e, t=self.skin_tree: self._select_all_tree(t)
         )
         self._build_preview_panel(body, "skin")
+        self._add_select_controls(top, self.skin_tree)
 
         opts = ttk.Frame(tab)
         opts.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
@@ -11720,6 +12216,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         self._update_selection_status()
 
     def _on_manual_npc_changed(self, *_args) -> None:
+        self._update_start_button()
         if self._manual_npc_after is not None:
             try:
                 self.after_cancel(self._manual_npc_after)
@@ -11767,6 +12264,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         url = self._preview_url(kind, entity)
         if url and cache_path.is_file() and cache_path.stat().st_size > 0:
             self._display_preview_image(kind, token, cache_path)
+            self._update_selection_status()
             return
         if not url:
             if kind == "skill":
@@ -11778,8 +12276,39 @@ class MaterialDownloadDialog(tk.Toplevel):
             else:
                 msg = "暂无预览"
             self._set_preview_message(kind, token, msg)
+            self._update_selection_status()
             return
         self._set_preview_message(kind, token, "加载预览中…")
+        if self._preview_debounce_after is not None:
+            try:
+                self.after_cancel(self._preview_debounce_after)
+            except Exception:
+                pass
+            self._preview_debounce_after = None
+        try:
+            self._preview_debounce_after = self.after(
+                150,
+                lambda k=kind, t=token, p=cache_path, u=url:
+                    self._start_preview_fetch(k, t, p, u),
+            )
+        except tk.TclError:
+            self._preview_debounce_after = None
+        self._update_selection_status()
+
+    def _start_preview_fetch(self, kind: str, token: int,
+                             cache_path: Path, url: str) -> None:
+        self._preview_debounce_after = None
+        panel = self._preview_panels.get(kind)
+        if not panel or panel["token"] != token:
+            return
+        if cache_path.is_file() and cache_path.stat().st_size > 0:
+            self._display_preview_image(kind, token, cache_path)
+            return
+        key = str(cache_path)
+        if key in self._preview_inflight:
+            self._preview_inflight[key] = token
+            return
+        self._preview_inflight[key] = token
 
         def work() -> None:
             try:
@@ -11791,16 +12320,18 @@ class MaterialDownloadDialog(tk.Toplevel):
                 tmp = cache_path.with_name(cache_path.name + ".part")
                 tmp.write_bytes(data)
                 tmp.replace(cache_path)
+                latest_token = self._preview_inflight.pop(key, token)
                 self.app.post((
-                    "material_preview", self, kind, token, str(cache_path), None,
+                    "material_preview", self, kind, latest_token,
+                    str(cache_path), None,
                 ))
             except Exception as exc:
+                latest_token = self._preview_inflight.pop(key, token)
                 self.app.post((
-                    "material_preview", self, kind, token, None, str(exc),
+                    "material_preview", self, kind, latest_token, None, str(exc),
                 ))
 
         threading.Thread(target=work, daemon=True).start()
-        self._update_selection_status()
 
     def on_preview(self, kind: str, token: int, path: str | None,
                    error: str | None) -> None:
@@ -11824,6 +12355,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         self._update_selection_status()
 
     def _update_selection_status(self) -> None:
+        self._update_start_button()
         if self.running:
             return
         try:
@@ -11879,9 +12411,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         top = ttk.Frame(tab)
         top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         ttk.Label(top, text="搜索：").pack(side="left")
-        ttk.Entry(top, textvariable=self.skill_search_var, width=26).pack(
-            side="left", padx=(4, 8)
-        )
+        self._add_search_control(top, self.skill_search_var, 26)
         ttk.Label(
             top, text="按技能名 / 编号 / 说明 / 特效文件搜索 · Ctrl+A 全选",
             foreground="#666",
@@ -11907,7 +12437,7 @@ class MaterialDownloadDialog(tk.Toplevel):
             ("type", "类型", 55, "center"),
             ("src", "特效文件", 120, "w"),
         ):
-            self.skill_tree.heading(key, text=text)
+            self.skill_tree.heading(key, text=text, command=lambda k=key: self._sort_list_by("skill", k))
             self.skill_tree.column(
                 key, width=width, anchor=anchor, stretch=(key == "name")
             )
@@ -11921,6 +12451,7 @@ class MaterialDownloadDialog(tk.Toplevel):
             "<Control-a>", lambda _e, t=self.skill_tree: self._select_all_tree(t)
         )
         self._build_preview_panel(body, "skill")
+        self._add_select_controls(top, self.skill_tree)
 
         opts = ttk.Frame(tab)
         opts.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
@@ -11932,9 +12463,20 @@ class MaterialDownloadDialog(tk.Toplevel):
             opts, text="技能特效保存到 保存目录/技能特效/<特效文件>",
             foreground="#666",
         ).pack(side="left", padx=(10, 0))
-        ttk.Label(opts, textvariable=self.skill_count_var, foreground="#666").pack(
-            side="right"
-        )
+        quick = ttk.Frame(tab)
+        quick.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Label(quick, text="快速筛选：", style="Muted.TLabel").pack(side="left")
+        for text, value in (
+            ("全部", "all"), ("有特效文件", "effect"),
+            ("物理", "physical"), ("魔法", "magic"),
+        ):
+            ttk.Radiobutton(
+                quick, text=text, variable=self.skill_quick_var, value=value,
+                command=self._refresh_skill_list,
+            ).pack(side="left", padx=(4, 0))
+        ttk.Label(
+            quick, textvariable=self.skill_count_var, foreground="#666",
+        ).pack(side="right")
 
     def _build_map_tab(self, notebook) -> None:
         tab = ttk.Frame(notebook, padding=(16, 12))
@@ -11945,9 +12487,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         top = ttk.Frame(tab)
         top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         ttk.Label(top, text="搜索：").pack(side="left")
-        ttk.Entry(top, textvariable=self.map_search_var, width=26).pack(
-            side="left", padx=(4, 8)
-        )
+        self._add_search_control(top, self.map_search_var, 26)
         ttk.Label(
             top, text="按地图编号 / 场景名称搜索 · Ctrl+A 全选",
             foreground="#666",
@@ -11969,7 +12509,7 @@ class MaterialDownloadDialog(tk.Toplevel):
             ("name", "场景名称", 220, "w"),
             ("bgm", "背景音乐", 260, "w"),
         ):
-            self.map_tree.heading(key, text=text)
+            self.map_tree.heading(key, text=text, command=lambda k=key: self._sort_list_by("map", k))
             self.map_tree.column(
                 key, width=width, anchor=anchor, stretch=(key == "name")
             )
@@ -11983,6 +12523,7 @@ class MaterialDownloadDialog(tk.Toplevel):
             "<Control-a>", lambda _e, t=self.map_tree: self._select_all_tree(t)
         )
         self._build_preview_panel(body, "map")
+        self._add_select_controls(top, self.map_tree)
 
         opts = ttk.Frame(tab)
         opts.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
@@ -11996,9 +12537,17 @@ class MaterialDownloadDialog(tk.Toplevel):
         ttk.Checkbutton(
             opts, text="同时下载背景音乐", variable=self.map_bgm_var
         ).pack(side="left")
-        ttk.Label(tab, textvariable=self.map_count_var, foreground="#666").grid(
-            row=3, column=0, columnspan=2, sticky="w", pady=(4, 0)
-        )
+        quick = ttk.Frame(tab)
+        quick.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Label(quick, text="快速筛选：", style="Muted.TLabel").pack(side="left")
+        for text, value in (("全部", "all"), ("有 BGM", "bgm"), ("无 BGM", "nobgm")):
+            ttk.Radiobutton(
+                quick, text=text, variable=self.map_quick_var, value=value,
+                command=self._refresh_map_list,
+            ).pack(side="left", padx=(6, 0))
+        ttk.Label(
+            quick, textvariable=self.map_count_var, foreground="#666",
+        ).pack(side="right")
         ttk.Label(
             tab,
             text=(
@@ -12025,9 +12574,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         type_box.pack(side="left", padx=(4, 8))
         type_box.bind("<<ComboboxSelected>>", self._on_other_type_changed)
         ttk.Label(top, text="搜索：").pack(side="left")
-        ttk.Entry(top, textvariable=self.other_search_var, width=20).pack(
-            side="left", padx=(4, 8)
-        )
+        self._add_search_control(top, self.other_search_var, 20)
         ttk.Label(
             top, text="单击预览 · Ctrl/Shift 多选 · Ctrl+A 全选",
             foreground="#666",
@@ -12050,7 +12597,7 @@ class MaterialDownloadDialog(tk.Toplevel):
             ("meta", "类型", 70, "center"),
             ("desc", "说明", 300, "w"),
         ):
-            self.other_tree.heading(key, text=text)
+            self.other_tree.heading(key, text=text, command=lambda k=key: self._sort_list_by("other", k))
             self.other_tree.column(
                 key, width=width, anchor=anchor, stretch=(key == "desc")
             )
@@ -12064,6 +12611,7 @@ class MaterialDownloadDialog(tk.Toplevel):
             "<Control-a>", lambda _e, t=self.other_tree: self._select_all_tree(t)
         )
         self._build_preview_panel(body, "other")
+        self._add_select_controls(top, self.other_tree)
 
         opts = ttk.Frame(tab)
         opts.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
@@ -12083,9 +12631,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         top = ttk.Frame(tab)
         top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         ttk.Label(top, text="搜索：").pack(side="left")
-        ttk.Entry(top, textvariable=self.npc_search_var, width=26).pack(
-            side="left", padx=(4, 8)
-        )
+        self._add_search_control(top, self.npc_search_var, 26)
         ttk.Label(
             top, text="单击预览 · 按编号 / 名称 / 备注搜索 · Ctrl+A 全选",
             foreground="#666",
@@ -12112,7 +12658,7 @@ class MaterialDownloadDialog(tk.Toplevel):
             ("name", "名称", 200, "w"),
             ("remark", "备注", 380, "w"),
         ):
-            self.npc_tree.heading(key, text=text)
+            self.npc_tree.heading(key, text=text, command=lambda k=key: self._sort_list_by("npc", k))
             self.npc_tree.column(
                 key, width=width, anchor=anchor, stretch=(key == "remark")
             )
@@ -12126,6 +12672,7 @@ class MaterialDownloadDialog(tk.Toplevel):
             "<Control-a>", lambda _e, t=self.npc_tree: self._select_all_tree(t)
         )
         self._build_preview_panel(body, "npc")
+        self._add_select_controls(top, self.npc_tree)
 
         opts = ttk.Frame(tab)
         opts.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
@@ -12136,9 +12683,17 @@ class MaterialDownloadDialog(tk.Toplevel):
         ttk.Checkbutton(
             opts, text="同时下载预览图 preview.png", variable=self.npc_preview_var
         ).pack(side="left")
-        ttk.Label(opts, textvariable=self.npc_count_var, foreground="#666").pack(
-            side="right"
-        )
+        quick = ttk.Frame(tab)
+        quick.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Label(quick, text="快速筛选：", style="Muted.TLabel").pack(side="left")
+        for text, value in (("全部", "all"), ("有名称", "named"), ("未命名", "unnamed")):
+            ttk.Radiobutton(
+                quick, text=text, variable=self.npc_quick_var, value=value,
+                command=self._refresh_npc_list,
+            ).pack(side="left", padx=(4, 0))
+        ttk.Label(
+            quick, textvariable=self.npc_count_var, foreground="#666",
+        ).pack(side="right")
 
         ttk.Label(
             tab,
@@ -12148,7 +12703,7 @@ class MaterialDownloadDialog(tk.Toplevel):
             ),
             foreground="#666",
             justify="left",
-        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
     def _build_bottom(self, outer) -> None:
         box = ttk.LabelFrame(outer, text="下载设置", padding=(12, 4, 12, 10))
@@ -12171,6 +12726,11 @@ class MaterialDownloadDialog(tk.Toplevel):
         ttk.Checkbutton(
             row1, text="下载完成后把 SWF 加入队列", variable=self.auto_queue_var
         ).pack(side="left")
+        skip_chk = ttk.Checkbutton(
+            row1, text="跳过已存在文件", variable=self.skip_existing_var,
+        )
+        skip_chk.pack(side="left", padx=(14, 0))
+        ToolTip(skip_chk, "目标文件已存在且非空时不重复下载（取消勾选则覆盖重新下载）")
         ttk.Label(
             row1, text="官方 CDN：res.17roco.qq.com", style="Faint.TLabel",
         ).pack(side="right")
@@ -12365,6 +12925,12 @@ class MaterialDownloadDialog(tk.Toplevel):
                     str(s.get("name") or "") for s in self._pet_skins(p["id"])
                 ).lower()
             ]
+        quick = self.pet_quick_var.get()
+        if quick == "skins":
+            matches = [p for p in matches if self._pet_skins(p["id"])]
+        elif quick == "icon":
+            matches = [p for p in matches if str(p.get("iconSrc") or "").strip()]
+        matches = self._apply_list_sort("pet", matches)
         total = len(matches)
         try:
             self.pet_tree.delete(*self.pet_tree.get_children())
@@ -12382,10 +12948,11 @@ class MaterialDownloadDialog(tk.Toplevel):
                 )
             except tk.TclError:
                 pass
-        if query:
+        if query or quick != "all":
             self.count_var.set(f"匹配 {total} 只 · 共 {len(self.pets)} 只")
         else:
             self.count_var.set(f"共 {total} 只宠物")
+        self._update_start_button()
 
     def _refresh_skin_list(self) -> None:
         self._skin_search_after = None
@@ -12404,6 +12971,7 @@ class MaterialDownloadDialog(tk.Toplevel):
                 )).lower()
                 if query in blob:
                     matches.append(skin)
+        matches = self._apply_list_sort("skin", matches)
         try:
             self.skin_tree.delete(*self.skin_tree.get_children())
         except tk.TclError:
@@ -12427,6 +12995,7 @@ class MaterialDownloadDialog(tk.Toplevel):
             self.skin_count_var.set(f"匹配 {len(matches)} 个 · 共 {len(self.skins)} 个皮肤")
         else:
             self.skin_count_var.set(f"共 {len(self.skins)} 个皮肤")
+        self._update_start_button()
 
     # -- 技能特效 / 地图 / 其他素材列表 -------------------------------
 
@@ -12452,6 +13021,14 @@ class MaterialDownloadDialog(tk.Toplevel):
                 or query in str(k.get("description") or "").lower()
                 or query in str(k.get("src") or "").lower()
             ]
+        quick = self.skill_quick_var.get()
+        if quick == "effect":
+            matches = [k for k in matches if str(k.get("src") or "").strip()]
+        elif quick == "physical":
+            matches = [k for k in matches if str(k.get("attack_type") or "") == "物理"]
+        elif quick == "magic":
+            matches = [k for k in matches if str(k.get("attack_type") or "") == "魔法"]
+        matches = self._apply_list_sort("skill", matches)
         total = len(matches)
         try:
             self.skill_tree.delete(*self.skill_tree.get_children())
@@ -12469,10 +13046,11 @@ class MaterialDownloadDialog(tk.Toplevel):
                 )
             except tk.TclError:
                 pass
-        if query:
+        if query or quick != "all":
             self.skill_count_var.set(f"匹配 {total} 个 · 共 {len(self.skills)} 个技能")
         else:
             self.skill_count_var.set(f"共 {total} 个技能")
+        self._update_start_button()
 
     def _on_map_search_changed(self, *_args) -> None:
         if self._map_search_after is not None:
@@ -12494,6 +13072,12 @@ class MaterialDownloadDialog(tk.Toplevel):
                 or query in str(m.get("name") or "").lower()
                 or query in str(m.get("bgm_text") or "").lower()
             ]
+        quick = self.map_quick_var.get()
+        if quick == "bgm":
+            matches = [m for m in matches if m.get("bgm")]
+        elif quick == "nobgm":
+            matches = [m for m in matches if not m.get("bgm")]
+        matches = self._apply_list_sort("map", matches)
         try:
             self.map_tree.delete(*self.map_tree.get_children())
         except tk.TclError:
@@ -12506,10 +13090,11 @@ class MaterialDownloadDialog(tk.Toplevel):
                 )
             except tk.TclError:
                 pass
-        if query:
+        if query or quick != "all":
             self.map_count_var.set(f"匹配 {len(matches)} 张 · 共 {len(self.maps)} 张地图")
         else:
             self.map_count_var.set(f"共 {len(self.maps)} 张地图")
+        self._update_start_button()
 
     def _other_type_kind(self) -> str:
         return {
@@ -12565,6 +13150,7 @@ class MaterialDownloadDialog(tk.Toplevel):
                 or query in str(x.get("description") or "").lower()
                 or query in str(x.get("type_label") or "").lower()
             ]
+        items = self._apply_list_sort("other", items)
         self.other_items = items
         self.other_by_id = {str(x["id"]): x for x in items}
         try:
@@ -12602,6 +13188,7 @@ class MaterialDownloadDialog(tk.Toplevel):
             self.other_count_var.set(f"匹配 {len(items)} 个 · 共 {total_label}")
         else:
             self.other_count_var.set(f"共 {total_label}")
+        self._update_start_button()
 
     # -- NPC 列表 -----------------------------------------------------
 
@@ -12686,6 +13273,12 @@ class MaterialDownloadDialog(tk.Toplevel):
                 or query in str(n.get("name") or "（未命名）").lower()
                 or query in str(n.get("remark") or "").lower()
             ]
+        quick = self.npc_quick_var.get()
+        if quick == "named":
+            matches = [n for n in matches if str(n.get("name") or "").strip()]
+        elif quick == "unnamed":
+            matches = [n for n in matches if not str(n.get("name") or "").strip()]
+        matches = self._apply_list_sort("npc", matches)
         try:
             self.npc_tree.delete(*self.npc_tree.get_children())
         except tk.TclError:
@@ -12699,10 +13292,11 @@ class MaterialDownloadDialog(tk.Toplevel):
                 )
             except tk.TclError:
                 pass
-        if query:
+        if query or quick != "all":
             self.npc_count_var.set(f"匹配 {len(matches)} 个 · 共 {len(self.npcs)} 个 NPC")
         else:
             self.npc_count_var.set(f"共 {len(self.npcs)} 个 NPC")
+        self._update_start_button()
 
     # -- 下载 ---------------------------------------------------------
 
@@ -12758,18 +13352,28 @@ class MaterialDownloadDialog(tk.Toplevel):
         self.app.cfg.save()
         return root
 
-    def _launch_download(self, tasks: list[DownloadTask], root: Path) -> None:
+    def _launch_download(self, tasks: list[DownloadTask], root: Path,
+                         skip_existing: bool | None = None) -> None:
         if not tasks:
             messagebox.showinfo("在线素材下载", "没有可下载的素材。", parent=self)
             return
+        self._last_root = root
         self.running = True
         self.stop_event = threading.Event()
         self.progress.configure(maximum=max(1, len(tasks)), value=0)
         self.status_var.set(f"开始下载 {len(tasks)} 个文件…")
-        self.start_btn.configure(state="disabled")
+        self.start_btn.configure(state="disabled", text="下载中…")
         self.stop_btn.configure(state="normal")
-        self.app.log(f"开始在线素材下载：{len(tasks)} 个文件 → {root}")
-        self.worker = MaterialDownloadWorker(self.app, self, tasks, self.stop_event)
+        if skip_existing is None:
+            skip_existing = bool(self.skip_existing_var.get())
+        self.app.log(
+            f"开始在线素材下载：{len(tasks)} 个文件 → {root}"
+            + ("（跳过已存在）" if skip_existing else "")
+        )
+        self.worker = MaterialDownloadWorker(
+            self.app, self, tasks, self.stop_event,
+            skip_existing=skip_existing,
+        )
         self.worker.start()
 
     def _map_tasks(self, ids: list[str], root: Path, add_queue: bool) -> None:
@@ -13017,6 +13621,19 @@ class MaterialDownloadDialog(tk.Toplevel):
                         optional=True,
                     ))
 
+        if not tasks:
+            messagebox.showinfo("在线素材下载", "没有可下载的素材。", parent=self)
+            return
+        if len(tasks) > self.CONFIRM_DOWNLOAD_THRESHOLD:
+            if not messagebox.askyesno(
+                "确认下载",
+                f"即将下载 {len(tasks)} 个文件：\n{root}\n\n"
+                "数量较多，下载可能需要一些时间，确定继续吗？",
+                parent=self,
+            ):
+                self.status_var.set("已取消下载")
+                self._update_start_button()
+                return
         self._launch_download(tasks, root)
 
     def stop_download(self) -> None:
@@ -13032,47 +13649,153 @@ class MaterialDownloadDialog(tk.Toplevel):
             pass
 
     def on_done(self, ok: bool, canceled: bool, paths: list[Path],
-                added: list[Path], failures: list[str], total: int) -> None:
+                added: list[Path], failures: list[str], total: int,
+                skipped: list[Path] | None = None,
+                failed_tasks: list[DownloadTask] | None = None) -> None:
+        skipped = list(skipped or [])
+        failed_tasks = list(failed_tasks or [])
         self.running = False
+        self._last_failed_tasks = failed_tasks
         try:
-            self.start_btn.configure(state="normal")
             self.stop_btn.configure(state="disabled")
         except tk.TclError:
             pass
+        self._update_start_button()
         if canceled:
-            self.status_var.set(f"已停止：完成 {len(paths)}/{total}")
+            self.status_var.set(
+                f"已停止：完成 {len(paths)}/{total}"
+                + (f"，跳过 {len(skipped)}" if skipped else "")
+            )
         elif failures:
-            self.status_var.set(f"完成 {len(paths)}/{total}，失败 {len(failures)}")
+            self.status_var.set(
+                f"完成 {len(paths)}/{total}，失败 {len(failures)}"
+                + (f"，跳过 {len(skipped)}" if skipped else "")
+            )
         else:
-            self.status_var.set(f"全部完成：{len(paths)} 个文件")
-
+            self.status_var.set(
+                f"全部完成：{len(paths)} 个文件"
+                + (f"，跳过 {len(skipped)} 个" if skipped else "")
+            )
+        summary_lines = [f"成功下载：{len(paths)} 个文件"]
+        if skipped:
+            summary_lines.append(f"跳过已存在：{len(skipped)} 个")
         if failures:
-            names = "\n".join(f"· {name}" for name in failures[:10])
-            extra = (
-                f"\n… 另有 {len(failures) - 10} 个失败"
-                if len(failures) > 10 else ""
+            summary_lines.append(f"失败：{len(failures)} 个")
+        if added and self.auto_queue_var.get():
+            summary_lines.append(f"已加入队列：{len(added)} 个 SWF")
+        if canceled:
+            summary_lines.append("任务已停止")
+        summary = " · ".join(summary_lines)
+        title = "下载完成" if not failures else "下载完成（有失败）"
+        if canceled and not failures:
+            title = "下载已停止"
+        try:
+            if (self._result_dialog is not None
+                    and self._result_dialog.winfo_exists()):
+                self._result_dialog.destroy()
+        except Exception:
+            pass
+        try:
+            self._result_dialog = DownloadResultDialog(
+                self, title, summary, failures, failed_tasks,
+                self._last_root,
+                on_open_dir=self._open_dir,
+                on_retry=self._retry_failed_tasks,
             )
-            messagebox.showwarning(
-                "在线素材下载",
-                f"下载完成，但有 {len(failures)} 个文件失败：\n{names}{extra}",
-                parent=self,
+        except Exception:
+            if failures:
+                names = "\n".join(f"· {name}" for name in failures[:10])
+                extra = (
+                    f"\n… 另有 {len(failures) - 10} 个失败"
+                    if len(failures) > 10 else ""
+                )
+                messagebox.showwarning(
+                    "在线素材下载",
+                    f"下载完成，但有 {len(failures)} 个文件失败：\n{names}{extra}",
+                    parent=self,
+                )
+            else:
+                messagebox.showinfo(
+                    "在线素材下载", summary, parent=self,
+                )
+
+    def _retry_failed_tasks(self, tasks: list[DownloadTask]) -> None:
+        if self.running or not tasks:
+            return
+        root = self._last_root
+        if root is None:
+            root = self._prepare_root()
+            if root is None:
+                return
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        self._launch_download(list(tasks), root)
+
+    def _selected_item_count(self) -> int:
+        if not hasattr(self, "notebook"):
+            return 0
+        try:
+            tab_index = self.notebook.index(self.notebook.select())
+        except Exception:
+            return 0
+        if tab_index == 0:
+            ids = [
+                iid for iid in self.pet_tree.selection()
+                if str(iid) in self.pets_by_id
+            ]
+            count = len(ids)
+            if self.pet_skins_var.get():
+                for pid in ids:
+                    count += len(self._pet_skins(pid))
+            return count
+        if tab_index == 1:
+            return len([
+                iid for iid in self.skin_tree.selection()
+                if str(iid) in self.skins_by_id
+            ])
+        if tab_index == 2:
+            return len([
+                iid for iid in self.skill_tree.selection()
+                if str(iid) in self.skills_by_id
+            ])
+        if tab_index == 3:
+            ids = {
+                str(iid) for iid in self.map_tree.selection()
+                if str(iid) in self.maps_by_id
+            }
+            ids.update(self._parse_ids(self.map_ids_var.get()))
+            return len(ids)
+        if tab_index == 4:
+            ids = {
+                str(iid) for iid in self.npc_tree.selection()
+                if str(iid) in self.npcs_by_id
+            }
+            ids.update(self._parse_ids(self.npc_ids_var.get()))
+            return len(ids)
+        return len([
+            iid for iid in self.other_tree.selection()
+            if str(iid) in self.other_by_id
+        ])
+
+    def _update_start_button(self) -> None:
+        if not hasattr(self, "start_btn"):
+            return
+        if self.running:
+            try:
+                self.start_btn.configure(state="disabled", text="下载中…")
+            except tk.TclError:
+                pass
+            return
+        count = self._selected_item_count()
+        try:
+            self.start_btn.configure(
+                state="normal" if count > 0 else "disabled",
+                text=f"开始下载 ({count})" if count > 0 else "开始下载",
             )
-        elif canceled:
-            messagebox.showinfo(
-                "在线素材下载",
-                f"已停止，成功 {len(paths)}/{total} 个文件。",
-                parent=self,
-            )
-        else:
-            extra = (
-                f"\n已加入队列 {len(added)} 个 SWF。"
-                if added and self.auto_queue_var.get() else ""
-            )
-            messagebox.showinfo(
-                "在线素材下载",
-                f"下载完成：{len(paths)} 个文件。{extra}",
-                parent=self,
-            )
+        except tk.TclError:
+            pass
 
     # -- 目录与关闭 ---------------------------------------------------
 
@@ -13127,7 +13850,8 @@ class MaterialDownloadDialog(tk.Toplevel):
             except Exception:
                 pass
             self._manual_npc_after = None
-        for attr in ("_skill_search_after", "_map_search_after", "_other_search_after"):
+        for attr in ("_skill_search_after", "_map_search_after", "_other_search_after",
+                     "_preview_debounce_after"):
             timer = getattr(self, attr, None)
             if timer is not None:
                 try:
@@ -13139,11 +13863,149 @@ class MaterialDownloadDialog(tk.Toplevel):
         self.destroy()
 
 
+class DownloadResultDialog(tk.Toplevel):
+    """下载完成结果窗口：查看失败列表、复制失败项、重试失败项或打开保存目录。"""
+
+    def __init__(self, parent, title: str, summary: str,
+                 failures: list[str], failed_tasks: list[DownloadTask],
+                 saved_root: Path | None, on_open_dir=None, on_retry=None):
+        super().__init__(parent)
+        apply_window_icon(self)
+        self.configure(bg=UI_BG)
+        self.parent_dialog = parent
+        self.failures = list(failures)
+        self.failed_tasks = list(failed_tasks)
+        self.saved_root = saved_root
+        self.on_open_dir = on_open_dir
+        self.on_retry = on_retry
+        self.title(title)
+        self.configure(bg=UI_BG)
+        self.transient(parent)
+        width = 620 if self.failures else 520
+        height = 480 if self.failures else 260
+        self.geometry(f"{width}x{height}")
+        self.minsize(width, height if self.failures else 240)
+        try:
+            self.update_idletasks()
+            x = parent.winfo_rootx() + max(0, (parent.winfo_width() - width) // 2)
+            y = parent.winfo_rooty() + max(0, (parent.winfo_height() - height) // 2)
+            self.geometry(f"{width}x{height}+{x}+{y}")
+        except Exception:
+            pass
+
+        outer = ttk.Frame(self, padding=14)
+        outer.pack(fill="both", expand=True)
+        header = ttk.Frame(outer, style="Header.TFrame", padding=(16, 12))
+        header.pack(fill="x")
+        ttk.Label(header, text=title, style="HeaderTitle.TLabel").pack(anchor="w")
+        ttk.Label(header, text=summary, style="HeaderSub.TLabel").pack(
+            anchor="w", pady=(3, 0)
+        )
+
+        if self.failures:
+            fail_head = ttk.Frame(outer)
+            fail_head.pack(fill="x", pady=(12, 4))
+            ttk.Label(
+                fail_head, text=f"失败列表（{len(self.failures)}）",
+                style="Muted.TLabel",
+            ).pack(side="left")
+            self.copy_btn = ttk.Button(
+                fail_head, text="复制失败列表", style="Link.TButton",
+                command=self._copy_failures,
+            )
+            self.copy_btn.pack(side="right")
+            self.copy_status_var = tk.StringVar(value="")
+            ttk.Label(
+                fail_head, textvariable=self.copy_status_var,
+                style="Faint.TLabel",
+            ).pack(side="right", padx=(0, 8))
+            box = ttk.Frame(outer)
+            box.pack(fill="both", expand=True)
+            box.rowconfigure(0, weight=1)
+            box.columnconfigure(0, weight=1)
+            self.fail_text = tk.Text(
+                box, height=9, wrap="word", relief="flat",
+                bg=UI_SURFACE, fg="#334155",
+                highlightthickness=1, highlightbackground=UI_BORDER,
+                padx=8, pady=6, font=("Microsoft YaHei UI", 9),
+            )
+            self.fail_text.grid(row=0, column=0, sticky="nsew")
+            ysb = ttk.Scrollbar(
+                box, orient="vertical", command=self.fail_text.yview
+            )
+            ysb.grid(row=0, column=1, sticky="ns")
+            self.fail_text.configure(yscrollcommand=ysb.set)
+            self.fail_text.insert(
+                "1.0", "\n".join(f"· {name}" for name in self.failures)
+            )
+            self.fail_text.configure(state="disabled")
+
+        buttons = ttk.Frame(outer)
+        buttons.pack(fill="x", pady=(12, 0))
+        if saved_root is not None:
+            ttk.Button(
+                buttons, text="打开保存目录", command=self._open_dir,
+            ).pack(side="left")
+        ttk.Button(
+            buttons, text="关闭", command=self.destroy,
+        ).pack(side="right")
+        if self.failures and self.failed_tasks:
+            ttk.Button(
+                buttons, text="重试失败项", style="Accent.TButton",
+                command=self._retry,
+            ).pack(side="right", padx=(0, 8))
+        else:
+            ttk.Button(
+                buttons, text="好的", style="Accent.TButton",
+                command=self.destroy,
+            ).pack(side="right")
+
+    def _copy_failures(self) -> None:
+        try:
+            text = "\n".join(self.failures)
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.copy_status_var.set(f"已复制 {len(self.failures)} 条")
+            self.copy_btn.configure(text="已复制")
+            self.after(1500, self._reset_copy_label)
+        except Exception:
+            pass
+
+    def _reset_copy_label(self) -> None:
+        try:
+            if self.winfo_exists():
+                self.copy_btn.configure(text="复制失败列表")
+                self.copy_status_var.set("")
+        except Exception:
+            pass
+
+    def _open_dir(self) -> None:
+        if callable(self.on_open_dir):
+            try:
+                self.on_open_dir()
+            except Exception:
+                pass
+
+    def _retry(self) -> None:
+        tasks = list(self.failed_tasks)
+        try:
+            self.destroy()
+        except Exception:
+            pass
+        if callable(self.on_retry):
+            try:
+                self.on_retry(tasks)
+            except Exception:
+                pass
+
+
 class PresetDialog(tk.Toplevel):
     """导出预设列表。"""
 
     def __init__(self, app):
         super().__init__(app)
+        apply_window_icon(self)
+        self.configure(bg=UI_BG)
         self.app = app
         self.title("导出预设")
         self.geometry("700x440")
@@ -13151,7 +14013,7 @@ class PresetDialog(tk.Toplevel):
         self.transient(app)
         self.grab_set()
 
-        body = ttk.Frame(self, padding=10)
+        body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
         body.rowconfigure(0, weight=1)
         body.columnconfigure(0, weight=1)
@@ -13174,10 +14036,10 @@ class PresetDialog(tk.Toplevel):
         self.tree.configure(yscrollcommand=ysb.set)
         self.tree.bind("<Double-1>", lambda _e: self._apply())
 
-        buttons = ttk.Frame(self, padding=(10, 0, 10, 10))
+        buttons = ttk.Frame(self, padding=(14, 0, 14, 12))
         buttons.pack(fill="x")
         ttk.Button(buttons, text="关闭", command=self.destroy).pack(side="right")
-        ttk.Button(buttons, text="应用", command=self._apply).pack(
+        ttk.Button(buttons, text="应用", style="Accent.TButton", command=self._apply).pack(
             side="right", padx=6
         )
         ttk.Button(buttons, text="删除", command=self._delete).pack(
@@ -13235,6 +14097,8 @@ class CacheDialog(tk.Toplevel):
 
     def __init__(self, app):
         super().__init__(app)
+        apply_window_icon(self)
+        self.configure(bg=UI_BG)
         self.app = app
         self.title("缓存管理")
         self.geometry("760x480")
@@ -13251,7 +14115,7 @@ class CacheDialog(tk.Toplevel):
             ("搜索索引", cache / "search_index.json"),
         ]
 
-        body = ttk.Frame(self, padding=10)
+        body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
         body.rowconfigure(1, weight=1)
         body.columnconfigure(0, weight=1)
@@ -13276,11 +14140,11 @@ class CacheDialog(tk.Toplevel):
         ysb.grid(row=1, column=1, sticky="ns")
         self.tree.configure(yscrollcommand=ysb.set)
 
-        buttons = ttk.Frame(self, padding=(10, 0, 10, 10))
+        buttons = ttk.Frame(self, padding=(14, 0, 14, 12))
         buttons.pack(fill="x")
         ttk.Button(buttons, text="关闭", command=self.destroy).pack(side="right")
         ttk.Button(
-            buttons, text="清理选中", command=self._clear_selected,
+            buttons, text="清理选中", style="Danger.TButton", command=self._clear_selected,
         ).pack(side="right", padx=6)
         ttk.Button(buttons, text="刷新", command=self.refresh).pack(side="left")
         self.refresh()
@@ -13338,6 +14202,8 @@ class CacheDialog(tk.Toplevel):
 class SettingsDialog(tk.Toplevel):
     def __init__(self, app: App):
         super().__init__(app)
+        apply_window_icon(self)
+        self.configure(bg=UI_BG)
         self.app = app
         self.title("设置")
         self.resizable(False, False)
@@ -13354,7 +14220,7 @@ class SettingsDialog(tk.Toplevel):
         self.target_var = tk.StringVar(value=str(app.cfg.get("target_size", 4096)))
         self.crop_mode_var = tk.StringVar(value=app.crop_mode_var.get())
 
-        body = ttk.Frame(self, padding=12)
+        body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
         body.columnconfigure(1, weight=1)
 
@@ -13401,7 +14267,7 @@ class SettingsDialog(tk.Toplevel):
         ttk.Button(buttons, text="自动检测", command=self._auto_detect).pack(side="left")
         ttk.Button(buttons, text="测试", command=self._test).pack(side="left", padx=4)
         ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
-        ttk.Button(buttons, text="保存", command=self._save).pack(side="right", padx=4)
+        ttk.Button(buttons, text="保存", style="Accent.TButton", command=self._save).pack(side="right", padx=4)
 
         self.result_var = tk.StringVar(value="")
         ttk.Label(body, textvariable=self.result_var, foreground="#666").grid(
