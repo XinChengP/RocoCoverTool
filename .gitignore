@@ -9,6 +9,7 @@ favorites.json
 presets.json
 cache/
 导出/
+dist/
 
 # Bundled third-party binaries (download separately, see README)
 tools/

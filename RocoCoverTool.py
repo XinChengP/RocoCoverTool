@@ -60,9 +60,24 @@ from html import unescape
 from xfl_source import export_fla_to_svg, read_fla_meta
 from map_exporter import MapExporter, MapExportOptions, MapExportError
 
+from cover_utils import (
+    CACHE_AUTO_DIRS,
+    CACHE_AUTO_DIR_LABELS,
+    CACHE_AUTO_GRACE_SECONDS,
+    CACHE_AUTO_MAX_AGE_DAYS,
+    CACHE_AUTO_MAX_MB,
+    _png_dimensions,
+    cleanup_cache,
+    frame_sort_key,
+    human_size,
+    iter_cache_files,
+    onion_cache_path,
+    playback_cache_dir,
+)
+
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.7.0"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 PRESETS_PATH = BASE_DIR / "presets.json"
@@ -137,6 +152,36 @@ def set_dpi_awareness() -> None:
             ctypes.windll.user32.SetProcessDPIAware()
         except Exception:
             pass
+
+
+_HIGH_RES_TIMER = False
+
+
+def _begin_high_res_timer() -> None:
+    """播放期间把 Windows 计时器精度提到 1ms，after() 才能按帧间隔准时触发。
+
+    默认精度约 15.6ms，24fps 的 41ms 间隔会被量化到 47ms 左右，帧间隔
+    忽长忽短，看起来就是卡顿。非 Windows 或调用失败时静默跳过。
+    """
+    global _HIGH_RES_TIMER
+    if _HIGH_RES_TIMER or os.name != "nt":
+        return
+    try:
+        ctypes.windll.winmm.timeBeginPeriod(1)
+    except Exception:
+        return
+    _HIGH_RES_TIMER = True
+
+
+def _end_high_res_timer() -> None:
+    global _HIGH_RES_TIMER
+    if not _HIGH_RES_TIMER:
+        return
+    _HIGH_RES_TIMER = False
+    try:
+        ctypes.windll.winmm.timeEndPeriod(1)
+    except Exception:
+        pass
 
 
 def strip_ansi(text: str) -> str:
@@ -246,20 +291,6 @@ def make_check_indicator(master, checked: bool, disabled: bool = False) -> tk.Ph
                      (7, 9), (8, 8), (9, 7), (10, 6), (11, 5)):
             img.put(mark, to=(x, y, min(box - 3, x + 2), min(box - 3, y + 2)))
     return img
-
-
-def human_size(num: float) -> str:
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if num < 1024 or unit == "TB":
-            return f"{num:.1f} {unit}" if unit != "B" else f"{int(num)} B"
-        num /= 1024
-    return f"{num:.1f} TB"
-
-
-def frame_sort_key(path: Path):
-    if path.stem.isdigit():
-        return (0, int(path.stem))
-    return (1, path.name.lower())
 
 
 def read_swf_frame_rate(swf: Path) -> float:
@@ -2332,6 +2363,8 @@ class Config:
         "recent_downloads": [],
         "export_name_template": "",
         "export_after": "none",
+        "cache_max_mb": CACHE_AUTO_MAX_MB,
+        "cache_max_age_days": CACHE_AUTO_MAX_AGE_DAYS,
     }
 
     def __init__(self):
@@ -2385,6 +2418,15 @@ class Config:
             dl_path = BASE_DIR / dl_path
         self.data["download_dir"] = str(dl_path)
 
+        for key, fallback in (
+            ("cache_max_mb", CACHE_AUTO_MAX_MB),
+            ("cache_max_age_days", CACHE_AUTO_MAX_AGE_DAYS),
+        ):
+            try:
+                self.data[key] = max(0, int(self.data.get(key, fallback)))
+            except Exception:
+                self.data[key] = fallback
+
     def save(self) -> None:
         try:
             CONFIG_PATH.write_text(
@@ -2406,6 +2448,12 @@ class Config:
 # ---------------------------------------------------------------------------
 
 class Toolchain:
+    # SVG 探测结果缓存：键为 (类别, 路径, mtime_ns, size)。
+    # 预览、导出、播放构建会对同一帧反复探测尺寸/包围盒，每次探测都是一次
+    # ImageMagick 子进程；这里按文件签名记忆化，文件被重写后自动失效。
+    _probe_lock = threading.Lock()
+    _probe_cache: dict = {}
+
     def __init__(self, cfg: Config):
         self.ffdec = cfg.get("ffdec", "") or ""
         self.magick = cfg.get("magick", "") or ""
@@ -2800,7 +2848,42 @@ class Toolchain:
     # -- 尺寸 / 渲染 --------------------------------------------------
 
     @staticmethod
+    def _probe_key(kind: str, svg: Path) -> tuple | None:
+        try:
+            st = Path(svg).stat()
+        except OSError:
+            return None
+        return (kind, str(Path(svg)), st.st_mtime_ns, st.st_size)
+
+    @classmethod
+    def _probe_get(cls, key: tuple | None):
+        if key is None:
+            return None
+        with cls._probe_lock:
+            return cls._probe_cache.get(key)
+
+    @classmethod
+    def _probe_put(cls, key: tuple | None, value) -> None:
+        if key is None or value is None:
+            return
+        with cls._probe_lock:
+            if len(cls._probe_cache) >= 2048:
+                cls._probe_cache.clear()
+            cls._probe_cache[key] = value
+
+    @classmethod
+    def clear_probe_cache(cls) -> None:
+        with cls._probe_lock:
+            cls._probe_cache.clear()
+
+    @staticmethod
     def _svg_canvas_size(svg: Path) -> tuple[int, int]:
+        svg = Path(svg)
+        key = Toolchain._probe_key("canvas", svg)
+        cached = Toolchain._probe_get(key)
+        if cached is not None:
+            return cached
+        size = (1, 1)
         try:
             head = svg.read_text(encoding="utf-8", errors="ignore")[:4096]
             wm = re.search(r'width="([0-9.]+)(?:px)?"', head)
@@ -2808,30 +2891,41 @@ class Toolchain:
             if wm and hm:
                 width = max(1, int(round(float(wm.group(1)))))
                 height = max(1, int(round(float(hm.group(1)))))
-                return width, height
+                size = (width, height)
         except Exception:
             pass
-        return 1, 1
+        Toolchain._probe_put(key, size)
+        return size
 
     @staticmethod
     def _svg_image_source(svg: Path) -> Path | None:
         """Return the embedded PNG for a one-image SVG wrapper, if any."""
+        svg = Path(svg)
+        key = Toolchain._probe_key("source", svg)
+        with Toolchain._probe_lock:
+            if key is not None and key in Toolchain._probe_cache:
+                cached = Toolchain._probe_cache[key]
+                # 缓存命中时确认内嵌位图仍在，被清理后重新解析
+                if cached is None or Path(cached).is_file():
+                    return cached
+        source: Path | None = None
         try:
-            text = Path(svg).read_text(encoding="utf-8", errors="ignore")
+            text = svg.read_text(encoding="utf-8", errors="ignore")
             match = re.search(r'xlink:href="([^"]+\.png)"', text, re.I)
-            if not match:
-                return None
-            href = unquote(match.group(1))
-            if href.startswith("file:"):
-                candidate = Path(href[5:].lstrip("/"))
-            else:
-                candidate = Path(svg).parent / href
-            candidate = candidate.resolve()
-            if not candidate.is_file():
-                return None
-            return candidate
+            if match:
+                href = unquote(match.group(1))
+                if href.startswith("file:"):
+                    candidate = Path(href[5:].lstrip("/"))
+                else:
+                    candidate = Path(svg).parent / href
+                candidate = candidate.resolve()
+                if candidate.is_file():
+                    source = candidate
         except Exception:
-            return None
+            source = None
+        # None 也缓存：矢量 SVG 没有内嵌位图是常态，不必每次重新读全文
+        Toolchain._probe_put(key, source)
+        return source
 
     @staticmethod
     def _raster_resize(src: Path, dst: Path, max_px: int,
@@ -2839,15 +2933,21 @@ class Toolchain:
         if not src.is_file() or max_px <= 0:
             return False
         try:
-            code, out, err = Toolchain._static_run_capture([
-                Toolchain._static_magick, "identify", "-format", "%w %h",
-                str(src),
-            ])
-            nums = re.findall(r"\d+", out or "")
-            if code != 0 or len(nums) < 2:
-                return False
-            w, h = int(nums[0]), int(nums[1])
+            # PNG 直接读文件头取尺寸，省掉每帧一次 magick identify 子进程
+            w, h = _png_dimensions(src)
+            if w <= 1 and h <= 1:
+                code, out, err = Toolchain._static_run_capture([
+                    Toolchain._static_magick, "identify", "-format", "%w %h",
+                    str(src),
+                ])
+                nums = re.findall(r"\d+", out or "")
+                if code != 0 or len(nums) < 2:
+                    return False
+                w, h = int(nums[0]), int(nums[1])
             scale = min(1.0, max_px / max(w, h))
+        except Exception:
+            return False
+        try:
             if scale >= 0.999 and not alpha_floor:
                 shutil.copy2(src, dst)
                 return True
@@ -2874,11 +2974,22 @@ class Toolchain:
             return -1, "", str(exc)
 
     def native_size(self, svg: Path, trim: bool = True) -> tuple[int, int]:
-        raster = self._svg_image_source(Path(svg))
+        svg = Path(svg)
+        raster = self._svg_image_source(svg)
         if raster is not None:
             return _png_dimensions(raster)
         if not self.magick_ok:
             return (1, 1)
+        if trim:
+            # 与 native_bbox 共用缓存；二者都是同一次 -trim 的结果，
+            # 预览刚算过包围盒时这里直接命中，不再额外起 magick。
+            box = self.native_bbox(svg)
+            if box is not None:
+                return (max(1, int(round(box[2]))), max(1, int(round(box[3]))))
+        key = self._probe_key("size_trim" if trim else "size_canvas", svg)
+        cached = self._probe_get(key)
+        if cached is not None:
+            return cached
         cmd = [self.magick, "-background", "none", str(svg)]
         if trim:
             cmd += ["-trim", "+repage"]
@@ -2887,18 +2998,25 @@ class Toolchain:
         if code == 0 and out:
             numbers = re.findall(r"\d+", out)
             if len(numbers) >= 2:
-                return max(1, int(numbers[0])), max(1, int(numbers[1]))
+                size = (max(1, int(numbers[0])), max(1, int(numbers[1])))
+                self._probe_put(key, size)
+                return size
         return self._svg_canvas_size(svg)
 
     def native_bbox(self, svg: Path) -> tuple[float, float, float, float] | None:
         """96dpi 下画面内容的包围盒（x,y,w,h），包含滤镜范围。"""
-        raster = self._svg_image_source(Path(svg))
+        svg = Path(svg)
+        raster = self._svg_image_source(svg)
         if raster is not None:
             w, h = _png_dimensions(raster)
             if w > 1 and h > 1:
                 return 0.0, 0.0, float(w), float(h)
         if not self.magick_ok:
             return None
+        key = self._probe_key("bbox", svg)
+        cached = self._probe_get(key)
+        if cached is not None:
+            return cached
         code, out, err = self.run_capture([
             self.magick, "-background", "none", str(svg),
             "-trim", "-format", "%w %h %X %Y", "info:",
@@ -2911,7 +3029,9 @@ class Toolchain:
         w, h, x, y = (float(v) for v in match.groups())
         if w <= 0 or h <= 0:
             return None
-        return x, y, w, h
+        box = (x, y, w, h)
+        self._probe_put(key, box)
+        return box
 
     def render_box(self, svg: Path, out_png: Path,
                    box: tuple[float, float, float, float], target: int,
@@ -2997,6 +3117,11 @@ class Toolchain:
             return False, "未配置 ImageMagick（magick.exe）"
         out_png = Path(out_png)
         out_png.parent.mkdir(parents=True, exist_ok=True)
+        # 先写线程独享的临时文件再原子替换：洋葱皮预取与当前帧构建可能
+        # 同时生成同一张残影，读取方不会看到写了一半的 PNG。
+        tmp_png = out_png.with_name(
+            f"{out_png.stem}.{threading.get_ident()}.tmp.png"
+        )
         cmd = [
             self.magick, "-background", "none", str(src),
             "-channel", "A", "-evaluate", "multiply", f"{opacity:.3f}", "+channel",
@@ -3005,15 +3130,28 @@ class Toolchain:
         if size is not None and size[0] > 0 and size[1] > 0:
             # 残影要和当前主预览位图同尺寸，才能在 1:1 显示时完全对齐
             cmd += ["-filter", "Lanczos", "-resize", f"{int(size[0])}x{int(size[1])}!"]
-        cmd += ["-depth", "8", str(out_png)]
+        cmd += ["-depth", "8", str(tmp_png)]
         code, out, err = self.run_capture(cmd, timeout=60)
-        if code != 0 or not out_png.is_file() or out_png.stat().st_size == 0:
+        if code != 0 or not tmp_png.is_file() or tmp_png.stat().st_size == 0:
+            try:
+                tmp_png.unlink()
+            except OSError:
+                pass
             return False, (err or out or "洋葱皮渲染失败").splitlines()[0][:300]
+        try:
+            os.replace(tmp_png, out_png)
+        except OSError as exc:
+            try:
+                tmp_png.unlink()
+            except OSError:
+                pass
+            return False, f"洋葱皮写入失败：{exc}"
         return True, "OK"
 
     def trim_bbox(self, svg: Path, work_px: int = 200) -> tuple[int, int, int, int] | None:
         """在低分辨率下取得画面内容包围盒（返回 宽,高,x,y，单位是渲染像素）。"""
-        raster = self._svg_image_source(Path(svg))
+        svg = Path(svg)
+        raster = self._svg_image_source(svg)
         if raster is not None:
             w, h = _png_dimensions(raster)
             if w > 1 and h > 1:
@@ -3022,6 +3160,10 @@ class Toolchain:
                         max(1, int(round(h * scale))), 0, 0)
         if not self.magick_ok:
             return None
+        key = self._probe_key(f"trim{int(work_px)}", svg)
+        cached = self._probe_get(key)
+        if cached is not None:
+            return cached
         cmd = [
             self.magick,
             "-background", "none",
@@ -3037,8 +3179,10 @@ class Toolchain:
         match = re.search(r"(\d+)\s+(\d+)\s+([+-]?\d+)\s+([+-]?\d+)", out)
         if not match:
             return None
-        return (int(match.group(1)), int(match.group(2)),
-                int(match.group(3)), int(match.group(4)))
+        box = (int(match.group(1)), int(match.group(2)),
+               int(match.group(3)), int(match.group(4)))
+        self._probe_put(key, box)
+        return box
 
     def render_playback_frame(self, svg: Path, out_png: Path, percent: float,
                               crop_w: int, crop_h: int, crop_x: int, crop_y: int,
@@ -3076,15 +3220,18 @@ class Toolchain:
         if not ok:
             return False, (0, 0), msg
 
-        code2, dims, err2 = self.run_capture(
-            [self.magick, "identify", "-format", "%wx%h", str(out_png)],
-            timeout=30,
-        )
-        width = height = 0
-        if code2 == 0:
-            match = re.match(r"(\d+)x(\d+)", dims)
-            if match:
-                width, height = int(match.group(1)), int(match.group(2))
+        # 输出一定是 PNG：直接读文件头，省掉一次 magick identify 子进程
+        width, height = _png_dimensions(out_png)
+        if width <= 1 and height <= 1:
+            code2, dims, err2 = self.run_capture(
+                [self.magick, "identify", "-format", "%wx%h", str(out_png)],
+                timeout=30,
+            )
+            width = height = 0
+            if code2 == 0:
+                match = re.match(r"(\d+)x(\d+)", dims)
+                if match:
+                    width, height = int(match.group(1)), int(match.group(2))
         return True, (width, height), "OK"
 
 
@@ -3409,15 +3556,6 @@ class SpriteAnimation:
         else:
             rank = 5
         return (anim.priority, rank, -len(anim.frames), label)
-
-
-def playback_cache_dir(anim: SpriteAnimation, cache_root: Path, long_edge: int = 420) -> Path:
-    """播放缓存目录；MOV 导出复用它里面的内容裁剪框。"""
-    stat = anim.path.stat()
-    key = hashlib.md5(
-        f"v5|{anim.path}|{stat.st_mtime_ns}|{len(anim.frames)}|{long_edge}".encode("utf-8")
-    ).hexdigest()[:12]
-    return Path(cache_root) / "playback" / key
 
 
 def uniform_crop_cache_path(anim: SpriteAnimation, cache_root: Path,
@@ -3823,17 +3961,6 @@ class PreviewManager:
 # ---------------------------------------------------------------------------
 # 工作线程
 # ---------------------------------------------------------------------------
-
-def _png_dimensions(path: Path) -> tuple[int, int]:
-    try:
-        data = Path(path).read_bytes()[:24]
-        if data[:8] == b"\x89PNG\r\n\x1a\n":
-            return (int.from_bytes(data[16:20], "big"),
-                    int.from_bytes(data[20:24], "big"))
-    except Exception:
-        pass
-    return 1, 1
-
 
 def animate_pref_file() -> Path | None:
     appdata = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
@@ -4972,6 +5099,17 @@ class PlaybackWorker(threading.Thread):
         ))
 
     @staticmethod
+    def _raster_workers(n: int) -> int:
+        """栅格帧并行度：默认不超过 4（与矢量路径一致），可用环境变量覆盖便于测试。"""
+        env = os.environ.get("ROCO_PLAYBACK_WORKERS", "").strip()
+        default = min(4, os.cpu_count() or 2)
+        try:
+            workers = int(env) if env else default
+        except ValueError:
+            workers = default
+        return max(1, min(workers, 8, max(1, n)))
+
+    @staticmethod
     def _work_dir(out_dir: Path) -> Path:
         """每个线程先渲染到自己的临时目录，完成后再整体换入，避免并发/取消时互相覆盖。"""
         return out_dir.parent / f"{out_dir.name}.tmp-{threading.get_ident() & 0xFFFF}"
@@ -5072,17 +5210,48 @@ class PlaybackWorker(threading.Thread):
                 work_dir.mkdir(parents=True, exist_ok=True)
                 work_paths = self._frame_paths(work_dir)
                 self.app.post(("playback_progress", self.anim, n, n * 2))
-                for index, src in enumerate(raster_sources):
-                    if self.stop_event.is_set():
-                        shutil.rmtree(work_dir, ignore_errors=True)
-                        return
-                    ok = self.tool._raster_resize(src, work_paths[index], self.long_edge,
-                                                 alpha_floor=True)
+                # 栅格帧互不依赖：用线程池并行调用 magick，结果写各自独立的帧文件。
+                # 任何一帧失败都会置位 failed，其余任务尽快短路，随后回退到矢量路径。
+                workers = self._raster_workers(n)
+                failed = threading.Event()
+
+                def resize_one(index: int) -> bool:
+                    if self.stop_event.is_set() or failed.is_set():
+                        return False
+                    ok = self.tool._raster_resize(
+                        raster_sources[index], work_paths[index], self.long_edge,
+                        alpha_floor=True,
+                    )
                     if not ok:
-                        raster_mode = False
-                        break
-                    if index % 8 == 0 or index == n - 1:
-                        self.app.post(("playback_progress", self.anim, n + index + 1, n * 2))
+                        failed.set()
+                    return ok
+
+                completed = 0
+                cancelled = False
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [pool.submit(resize_one, i) for i in range(n)]
+                    for future in as_completed(futures):
+                        if self.stop_event.is_set():
+                            cancelled = True
+                            for pending in futures:
+                                pending.cancel()
+                            break
+                        completed += 1
+                        try:
+                            ok = future.result()
+                        except Exception:
+                            ok = False
+                        if not ok:
+                            failed.set()
+                        elif completed % 8 == 0 or completed == n:
+                            self.app.post((
+                                "playback_progress", self.anim, n + completed, n * 2,
+                            ))
+                if cancelled:
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                    return
+                if failed.is_set():
+                    raster_mode = False
                 if raster_mode:
                     self._write_meta(work_dir, canvas_w, canvas_h, (bx, by, bw, bh), "raster")
                     self._commit(work_dir, out_dir)
@@ -5233,6 +5402,10 @@ class PreviewView(tk.Canvas):
     CHECKER_LIGHT = "#1c2434"
     CHECKER_DARK = "#141a26"
     CHECKER_SIZE = 18
+    # 棋盘格贴图缓存（按画布尺寸）。整块贴图代替数千个矩形：Tk 每次重绘
+    # 都要逐个画矩形，播放/平移时每帧多花上百毫秒，是播放卡顿的主因。
+    _checker_cache: dict[tuple[int, int], tk.PhotoImage] = {}
+    _CHECKER_CACHE_MAX = 3
 
     def __init__(self, master, on_zoom=None, on_zoom_start=None):
         super().__init__(master, bg=UI_PREVIEW_BG, highlightthickness=0)
@@ -5253,6 +5426,8 @@ class PreviewView(tk.Canvas):
         self.on_zoom = on_zoom
         self.on_zoom_start = on_zoom_start
         self._checker_key = None
+        self._checker_item = None
+        self._checker_after_id = None
         self._drag_start = None
         self._pointer = None
         self._pending_anchor: tuple[float, float, float, float] | None = None
@@ -5613,24 +5788,96 @@ class PreviewView(tk.Canvas):
     def _draw_checker(self, enabled: bool) -> None:
         width = max(1, self.winfo_width())
         height = max(1, self.winfo_height())
-        key = (enabled and self.photo is not None, width, height)
+        show = bool(enabled and self.photo is not None)
+        key = (show, width, height)
         if key == self._checker_key:
             return
-        self._checker_key = key
-        self.delete("checker")
-        if not enabled or self.photo is None:
+        if not show:
+            self._checker_key = key
+            self._clear_checker()
             self.configure(bg="#242424")
             return
-        self.configure(bg=self.CHECKER_DARK)
+        photo = self._checker_cache.get((width, height))
+        if photo is None:
+            if self._checker_item is not None:
+                # 画布尺寸变化：旧贴图先留着，等尺寸稳定后再重建，避免拖动
+                # 窗口时每个 Configure 都重建整张贴图。
+                self._schedule_checker_rebuild()
+                return
+            photo = self._build_checker_photo(width, height)
+        self._apply_checker(photo, key)
+
+    def _clear_checker(self) -> None:
+        if self._checker_item is not None:
+            self.delete("checker")
+            self._checker_item = None
+
+    def _build_checker_photo(self, width: int, height: int) -> tk.PhotoImage:
+        cache = PreviewView._checker_cache
+        cached = cache.get((width, height))
+        if cached is not None:
+            return cached
         size = self.CHECKER_SIZE
-        for row, y in enumerate(range(0, height, size)):
-            for col, x in enumerate(range(0, width, size)):
-                fill = self.CHECKER_LIGHT if (row + col) % 2 == 0 else self.CHECKER_DARK
-                self.create_rectangle(
-                    x, y, min(width, x + size), min(height, y + size),
-                    fill=fill, outline="", tags=("checker",),
+        tw = 2 * size
+        tile = tk.PhotoImage(width=tw, height=tw)
+        tile.put(self.CHECKER_LIGHT, to=(0, 0, size, size))
+        tile.put(self.CHECKER_DARK, to=(size, 0, tw, size))
+        tile.put(self.CHECKER_DARK, to=(0, size, size, tw))
+        tile.put(self.CHECKER_LIGHT, to=(size, size, tw, tw))
+        photo = tk.PhotoImage(width=width, height=height)
+        y = 0
+        while y < height:
+            h = min(tw, height - y)
+            photo.tk.call(
+                str(photo), "copy", str(tile),
+                "-from", 0, 0, tw, h, "-to", 0, y,
+            )
+            x = tw
+            while x < width:
+                w = min(x, width - x)
+                photo.tk.call(
+                    str(photo), "copy", str(photo),
+                    "-from", 0, y, w, y + h, "-to", x, y,
                 )
+                x += w
+            y += h
+        if len(cache) >= self._CHECKER_CACHE_MAX:
+            cache.pop(next(iter(cache)), None)
+        cache[(width, height)] = photo
+        return photo
+
+    def _apply_checker(self, photo: tk.PhotoImage,
+                       key: tuple[bool, int, int]) -> None:
+        self._checker_key = key
+        self.configure(bg=self.CHECKER_DARK)
+        if self._checker_item is None:
+            self._checker_item = self.create_image(
+                0, 0, anchor="nw", image=photo, tags=("checker",),
+            )
+        else:
+            self.itemconfigure(self._checker_item, image=photo, state="normal")
         self.tag_lower("checker")
+
+    def _schedule_checker_rebuild(self) -> None:
+        # 每次尺寸变化都重新计时：拖动窗口期间沿用旧贴图，停稳后再重建一次。
+        if self._checker_after_id is not None:
+            try:
+                self.after_cancel(self._checker_after_id)
+            except Exception:
+                pass
+        self._checker_after_id = self.after(140, self._rebuild_checker)
+
+    def _rebuild_checker(self) -> None:
+        self._checker_after_id = None
+        if not self.show_checker or self.photo is None:
+            return
+        width = max(1, self.winfo_width())
+        height = max(1, self.winfo_height())
+        key = (True, width, height)
+        if key == self._checker_key:
+            return
+        photo = self._build_checker_photo(width, height)
+        self._apply_checker(photo, key)
 
     def _redraw(self) -> None:
         width = max(1, self.winfo_width())
@@ -5814,6 +6061,9 @@ class App(tk.Tk):
         self.play_requested = False
         self._play_after = None
         self.play_interval = 41
+        # 播放按绝对时间排程：每帧的开始时刻 = 基准 + n × 间隔，
+        # 不把上一帧的耗时逐帧累积成漂移。
+        self._play_deadline: float | None = None
         self.play_request_edge: float | None = None
         self._play_fit_after: str | None = None
         self._play_recheck_after: str | None = None
@@ -5823,6 +6073,9 @@ class App(tk.Tk):
         self.onion_token = 0
         self.onion_after = None
         self.onion_photo = None
+        self._onion_prefetch_q: queue.Queue = queue.Queue(maxsize=32)
+        self._onion_prefetch_seen: set[str] = set()
+        self._onion_prefetch_thread: threading.Thread | None = None
         self.loop_var = tk.BooleanVar(value=True)
         self.checker_var = tk.BooleanVar(value=True)
         self.onion_var = tk.BooleanVar(value=False)
@@ -5869,8 +6122,61 @@ class App(tk.Tk):
         self._setup_drag_drop()
         self.after(150, self._poll_dropped_paths)
         self.after(800, self._offer_restore_queue)
+        self.cache_dialog: CacheDialog | None = None
+        self.after(1200, self._startup_cache_cleanup)
         if self.topmost_var.get():
             self.after(250, self._on_topmost_toggle)
+
+    # -- 缓存自动清理 ---------------------------------------------------
+
+    def _cache_policy(self) -> tuple[int, int]:
+        try:
+            max_mb = max(0, int(self.cfg.get("cache_max_mb", CACHE_AUTO_MAX_MB)))
+        except Exception:
+            max_mb = CACHE_AUTO_MAX_MB
+        try:
+            max_days = max(0, int(self.cfg.get("cache_max_age_days", CACHE_AUTO_MAX_AGE_DAYS)))
+        except Exception:
+            max_days = CACHE_AUTO_MAX_AGE_DAYS
+        return max_mb, max_days
+
+    def _startup_cache_cleanup(self) -> None:
+        """启动后在后台线程按上限回收可再生缓存，不阻塞界面。"""
+        max_mb, max_days = self._cache_policy()
+        if max_mb <= 0 and max_days <= 0:
+            return
+        root = Path(self.cfg.get("cache_dir"))
+
+        def worker():
+            try:
+                stats = cleanup_cache(root, max_mb, max_days)
+            except Exception:
+                return
+            if stats["removed_files"]:
+                self.post(("cache_cleaned", stats, True))
+
+        threading.Thread(target=worker, daemon=True, name="cache-cleanup").start()
+
+    def _on_cache_cleaned(self, stats: dict, auto: bool) -> None:
+        if stats.get("removed_files"):
+            prefix = "已自动清理缓存" if auto else "缓存清理完成"
+            self.log(
+                f"{prefix}：删除 {stats['removed_files']} 个文件，释放 "
+                f"{human_size(stats['removed_bytes'])}，剩余 "
+                f"{human_size(stats['remaining_bytes'])}"
+            )
+        elif not auto:
+            self.log("缓存清理完成：没有可回收的文件")
+        dialog = getattr(self, "cache_dialog", None)
+        if dialog is not None:
+            try:
+                if dialog.winfo_exists():
+                    dialog.refresh()
+            except tk.TclError:
+                pass
+        self.status_var.set(
+            f"已自动释放缓存 {human_size(stats['removed_bytes'])}" if auto else "缓存清理完成"
+        )
 
     def _apply_saved_geometry(self, screen_w: int, screen_h: int) -> None:
         saved = str(self.cfg.get("window_geometry") or "").strip()
@@ -8108,14 +8414,14 @@ class App(tk.Tk):
     def _schedule_hd_preview(self) -> None:
         # 预览位图始终 1:1 显示：只要不在播放，缩放、适应、切帧、松手后
         # 都按当前显示尺寸重新渲染一张清晰位图替换进来（Tk 自身不做缩放）。
+        # 节流而非纯防抖：首个缩放事件立即开渲，连续滚轮时已排定的渲染照常
+        # 触发并读取最新目标（PreviewManager 只保留最新请求），渲染完一帧马上
+        # 接上最新目标，不必等到“松手”才有反馈。
         if self.playing:
             return
         if self.hd_after is not None:
-            try:
-                self.after_cancel(self.hd_after)
-            except Exception:
-                pass
-        self.hd_after = self.after(90, self._request_hd_preview)
+            return
+        self.hd_after = self.after(20, self._request_hd_preview)
 
     def _request_hd_preview(self) -> None:
         self.hd_after = None
@@ -8505,7 +8811,7 @@ class App(tk.Tk):
         fps = 24.0
         if self.current_job is not None:
             fps = self.current_job.frame_rate or 24.0
-        self.play_interval = max(16, int(1000 / max(1.0, round(fps))) - 3)
+        self.play_interval = max(16, int(round(1000 / max(1.0, round(fps)))))
         if not self.playing:
             self.status_var.set(
                 f"动画已就绪 · {fps:.0f} fps · {len(frames)} 帧 · "
@@ -8555,6 +8861,11 @@ class App(tk.Tk):
         anim = self.current_anim
         if (anim is None or not self.play_frames
                 or self.play_anim_path != anim.path):
+            return
+        if self.playing:
+            # 播放中绝不后台跑 Lanczos：多进程重采样会和 Tk 重绘抢 CPU，帧率
+            # 直接掉到十几帧。播放中确实需要新适配帧时由 _play_tick 先暂停、
+            # 再排程到这里生成。
             return
         if not self._play_fit_pending():
             return
@@ -8663,6 +8974,15 @@ class App(tk.Tk):
             return
         if self.current_anim is None:
             return
+        # 未勾选「保持缩放」时播放本来就要回到适应视图，必须先复位再判断是否
+        # 需要重建/适配：否则放大后点播放会按放大尺寸等一整组 Lanczos 适配帧
+        # （甚至重渲染整组播放帧），复位后却根本用不上，白白卡几秒到十几秒。
+        if (not self.keep_zoom_play_var.get()
+                and (abs(self.preview_view.zoom - 1.0) > 0.01
+                     or abs(self.preview_view.pan_x) > 0.5
+                     or abs(self.preview_view.pan_y) > 0.5)):
+            self.preview_view.fit_to_window()
+            self.log("播放已恢复适应视图（可勾选「保持缩放」放大播放）")
         if self._playback_needs_rebuild():
             # 视口变大或勾选了「保持缩放」放大播放：先按新尺寸重渲染，再自动开始
             self.play_requested = True
@@ -8677,12 +8997,6 @@ class App(tk.Tk):
             self._schedule_play_fit(0)
             return
         self._cancel_hd_preview()
-        if (not self.keep_zoom_play_var.get()
-                and (abs(self.preview_view.zoom - 1.0) > 0.01
-                     or abs(self.preview_view.pan_x) > 0.5
-                     or abs(self.preview_view.pan_y) > 0.5)):
-            self.preview_view.fit_to_window()
-            self.log("播放已恢复适应视图（可勾选「保持缩放」放大播放）")
         if self.range_enabled_var.get():
             start, end = self._range()
             if not (start <= self.current_frame_index <= end):
@@ -8705,6 +9019,8 @@ class App(tk.Tk):
         else:
             suffix = " · 放大播放" if self.preview_view.zoom != 1.0 else ""
             self.status_var.set(f"播放中 · {fps:.0f} fps{suffix}")
+        _begin_high_res_timer()
+        self._play_deadline = time.perf_counter() + self.play_interval / 1000.0
         self._play_after = self.after(self.play_interval, self._play_tick)
 
     def _play_tick(self) -> None:
@@ -8714,6 +9030,8 @@ class App(tk.Tk):
         if self._playback_needs_rebuild():
             # 播放中视口变大 / 放大：暂停并按新尺寸重渲染，就绪后自动续播
             self.playing = False
+            self._play_deadline = None
+            _end_high_res_timer()
             self.play_requested = True
             try:
                 self.btn_play.configure(text="▶ 播放")
@@ -8725,6 +9043,8 @@ class App(tk.Tk):
         if self._play_fit_pending():
             # 播放中视口变小等：暂停并等待新的适配帧，就绪后自动续播
             self.playing = False
+            self._play_deadline = None
+            _end_high_res_timer()
             self.play_requested = True
             try:
                 self.btn_play.configure(text="▶ 播放")
@@ -8733,7 +9053,6 @@ class App(tk.Tk):
             self.status_var.set("正在准备平滑播放帧…")
             self._schedule_play_fit(0)
             return
-        tick_started = time.time()
         if self.range_enabled_var.get():
             start, end = self._range()
             current = self.current_frame_index
@@ -8754,12 +9073,23 @@ class App(tk.Tk):
             next_index = (self.current_frame_index + 1) % count
         self._set_frame_index(next_index, preview=False)
         self._show_play_frame(next_index)
-        elapsed_ms = int((time.time() - tick_started) * 1000)
-        delay = max(1, self.play_interval - elapsed_ms)
+        interval = max(1, self.play_interval) / 1000.0
+        now = time.perf_counter()
+        if self._play_deadline is None:
+            self._play_deadline = now
+        self._play_deadline += interval
+        if now - self._play_deadline > interval:
+            # 已经落后超过一整帧（例如窗口拖动阻塞了事件循环）：重置基准，
+            # 不连续追帧，避免突然快进。
+            self._play_deadline = now + interval
+        delay = int(round((self._play_deadline - now) * 1000))
+        delay = max(1, min(delay, max(1, self.play_interval)))
         self._play_after = self.after(delay, self._play_tick)
 
     def pause_playback(self, update_preview: bool = True) -> None:
         was_playing = self.playing
+        self._play_deadline = None
+        _end_high_res_timer()
         if self._play_after is not None:
             try:
                 self.after_cancel(self._play_after)
@@ -9389,6 +9719,7 @@ class App(tk.Tk):
         self.onion_after = self.after(
             80, lambda: self._start_onion_build(src, token, target)
         )
+        self._prefetch_onion_neighbors()
 
     def _start_onion_build(self, src: Path, token: int,
                            target: tuple[int, int] | None = None) -> None:
@@ -9397,24 +9728,98 @@ class App(tk.Tk):
             target=self._build_onion, args=(src, token, target), daemon=True
         ).start()
 
+    def _ensure_onion_cache(self, src: Path,
+                            target: tuple[int, int] | None) -> tuple[Path | None, str]:
+        """确保某帧残影的缓存文件存在，返回 (路径, 错误信息)。可被预取线程调用。"""
+        try:
+            out = onion_cache_path(Path(self.cfg.get("cache_dir")), src, target)
+        except Exception as exc:
+            return None, str(exc)
+        try:
+            if out.is_file() and out.stat().st_size > 0:
+                return out, ""
+        except OSError:
+            pass
+        ok, msg = self.tool.make_onion_png(src, out, 0.35, size=target)
+        if not ok:
+            return None, msg
+        return out, ""
+
     def _build_onion(self, src: Path, token: int,
                      target: tuple[int, int] | None = None) -> None:
         try:
-            stat = src.stat()
-            size_key = f"{target[0]}x{target[1]}" if target else "auto"
-            key = hashlib.md5(
-                f"v2|{src}|{stat.st_mtime_ns}|{stat.st_size}|0.35|{size_key}".encode("utf-8")
-            ).hexdigest()[:12]
-            out_dir = Path(self.cfg.get("cache_dir")) / "preview" / "onion"
-            out = out_dir / f"{key}.png"
-            if not out.is_file() or out.stat().st_size == 0:
-                ok, msg = self.tool.make_onion_png(src, out, 0.35, size=target)
-                if not ok:
-                    self.post(("onion", token, "", msg))
-                    return
+            out, msg = self._ensure_onion_cache(src, target)
+            if out is None:
+                self.post(("onion", token, "", msg))
+                return
             self.post(("onion", token, str(out), ""))
         except Exception as exc:
             self.post(("onion", token, "", str(exc)))
+
+    def _onion_prefetch_target(self) -> tuple[int, int] | None:
+        main = self.preview_view.photo
+        if main is not None and main.width() > 0 and main.height() > 0:
+            return (main.width(), main.height())
+        return None
+
+    def _prefetch_onion_neighbors(self) -> None:
+        """空闲时预生成前后相邻帧的洋葱皮残影，切帧后可直接命中缓存。"""
+        if (self.playing
+                or not self.onion_var.get()
+                or not self.play_ready
+                or self.current_anim is None
+                or self.play_anim_path != self.current_anim.path):
+            return
+        target = self._onion_prefetch_target()
+        current_prev = self.current_frame_index - 1
+        cache_root = Path(self.cfg.get("cache_dir"))
+        for index in (current_prev - 1, current_prev + 1):
+            if index < 0 or index >= len(self.play_paths):
+                continue
+            src = Path(self.play_paths[index])
+            if not src.is_file():
+                continue
+            try:
+                out = onion_cache_path(cache_root, src, target)
+            except Exception:
+                continue
+            name = out.name
+            if name in self._onion_prefetch_seen:
+                continue
+            try:
+                if out.is_file() and out.stat().st_size > 0:
+                    continue
+            except OSError:
+                pass
+            if len(self._onion_prefetch_seen) >= 512:
+                self._onion_prefetch_seen.clear()
+            self._onion_prefetch_seen.add(name)
+            try:
+                self._onion_prefetch_q.put_nowait((src, target))
+            except queue.Full:
+                self._onion_prefetch_seen.discard(name)
+                break
+        self._ensure_onion_prefetch_thread()
+
+    def _ensure_onion_prefetch_thread(self) -> None:
+        thread = self._onion_prefetch_thread
+        if thread is not None and thread.is_alive():
+            return
+        thread = threading.Thread(target=self._onion_prefetch_loop, daemon=True)
+        self._onion_prefetch_thread = thread
+        thread.start()
+
+    def _onion_prefetch_loop(self) -> None:
+        while True:
+            src, target = self._onion_prefetch_q.get()
+            try:
+                if self.playing or not self.onion_var.get():
+                    continue
+                self._ensure_onion_cache(src, target)
+            except Exception:
+                pass
+            finally:
+                self._onion_prefetch_q.task_done()
 
     def _on_onion_ready(self, token: int, path: str, error: str) -> None:
         if token != self.onion_token or self.playing or not self.onion_var.get():
@@ -10883,6 +11288,9 @@ class App(tk.Tk):
         elif kind == "onion":
             _, token, path, error = event
             self._on_onion_ready(token, path, error)
+        elif kind == "cache_cleaned":
+            _, stats, auto = event
+            self._on_cache_cleaned(stats, auto)
         elif kind == "overview_scores":
             _, dialog, scores = event
             try:
@@ -15965,24 +16373,26 @@ class CacheDialog(tk.Toplevel):
         self.minsize(640, 360)
         self.transient(app)
         self.grab_set()
+        app.cache_dialog = self
         cache = Path(app.cfg.get("cache_dir"))
         self.items = [
-            ("预览 / 缩放 / 洋葱皮", cache / "preview"),
-            ("播放帧", cache / "playback"),
-            ("播放平滑帧", cache / "playback_fit"),
-            ("统一裁剪结果", cache / "uniform"),
-            ("快速复制临时图", cache / "quick"),
+            (CACHE_AUTO_DIR_LABELS[name], cache / name) for name in CACHE_AUTO_DIRS
+        ] + [
             ("搜索索引", cache / "search_index.json"),
         ]
 
         body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
-        body.rowconfigure(1, weight=1)
+        body.rowconfigure(2, weight=1)
         body.columnconfigure(0, weight=1)
         ttk.Label(
             body, text="以下缓存都可以安全清理，下次使用时会自动重建。",
             foreground="#666",
         ).grid(row=0, column=0, sticky="w", pady=(0, 6))
+        self.summary_var = tk.StringVar(value="")
+        ttk.Label(body, textvariable=self.summary_var).grid(
+            row=1, column=0, sticky="w", pady=(0, 6),
+        )
         self.tree = ttk.Treeview(
             body, columns=("name", "size", "path"),
             show="headings", selectmode="extended",
@@ -15995,9 +16405,9 @@ class CacheDialog(tk.Toplevel):
             self.tree.heading(key, text=text)
             self.tree.column(key, width=width, anchor=anchor,
                              stretch=(key == "path"))
-        self.tree.grid(row=1, column=0, sticky="nsew")
+        self.tree.grid(row=2, column=0, sticky="nsew")
         ysb = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
-        ysb.grid(row=1, column=1, sticky="ns")
+        ysb.grid(row=2, column=1, sticky="ns")
         self.tree.configure(yscrollcommand=ysb.set)
 
         buttons = ttk.Frame(self, padding=(14, 0, 14, 12))
@@ -16006,8 +16416,18 @@ class CacheDialog(tk.Toplevel):
         ttk.Button(
             buttons, text="清理选中", style="Danger.TButton", command=self._clear_selected,
         ).pack(side="right", padx=6)
+        ttk.Button(
+            buttons, text="自动清理", command=self._auto_clean,
+        ).pack(side="right")
         ttk.Button(buttons, text="刷新", command=self.refresh).pack(side="left")
         self.refresh()
+
+    def destroy(self) -> None:
+        try:
+            if getattr(self.app, "cache_dialog", None) is self:
+                self.app.cache_dialog = None
+        finally:
+            super().destroy()
 
     @staticmethod
     def _size(path: Path) -> int:
@@ -16030,11 +16450,45 @@ class CacheDialog(tk.Toplevel):
 
     def refresh(self) -> None:
         self.tree.delete(*self.tree.get_children())
+        total = 0
         for i, (name, path) in enumerate(self.items):
+            size = self._size(path)
+            total += size
             self.tree.insert(
                 "", "end", iid=str(i),
-                values=(name, human_size(self._size(path)), path),
+                values=(name, human_size(size), path),
             )
+        max_mb, max_days = self.app._cache_policy()
+        try:
+            policy = cleanup_cache(
+                Path(self.app.cfg.get("cache_dir")), max_mb, max_days, dry_run=True,
+            )
+            reclaim = policy["removed_bytes"]
+        except Exception:
+            reclaim = 0
+        limit_text = f"{max_mb} MB" if max_mb > 0 else "不限"
+        age_text = f"{max_days} 天" if max_days > 0 else "不限"
+        self.summary_var.set(
+            f"当前缓存共 {human_size(total)}；按自动清理规则（上限 {limit_text}，"
+            f"保留 {age_text}）现在可回收 {human_size(reclaim)}。"
+        )
+
+    def _auto_clean(self) -> None:
+        if getattr(self.app, "busy", False):
+            messagebox.showinfo("缓存管理", "请先停止当前任务，再自动清理缓存。", parent=self)
+            return
+        root = Path(self.app.cfg.get("cache_dir"))
+        max_mb, max_days = self.app._cache_policy()
+
+        def worker():
+            try:
+                stats = cleanup_cache(root, max_mb, max_days)
+            except Exception as exc:
+                self.app.post(("log", f"自动清理缓存失败：{exc}"))
+                return
+            self.app.post(("cache_cleaned", stats, False))
+
+        threading.Thread(target=worker, daemon=True, name="cache-cleanup-manual").start()
 
     def _clear_selected(self) -> None:
         selected = [self.items[int(iid)] for iid in self.tree.selection()]
@@ -16081,6 +16535,12 @@ class SettingsDialog(tk.Toplevel):
         self.crop_mode_var = tk.StringVar(value=app.crop_mode_var.get())
         self.name_template_var = tk.StringVar(
             value=str(app.cfg.get("export_name_template") or "")
+        )
+        self.cache_max_mb_var = tk.StringVar(
+            value=str(app.cfg.get("cache_max_mb", CACHE_AUTO_MAX_MB))
+        )
+        self.cache_max_days_var = tk.StringVar(
+            value=str(app.cfg.get("cache_max_age_days", CACHE_AUTO_MAX_AGE_DAYS))
         )
 
         body = ttk.Frame(self, padding=14)
@@ -16135,8 +16595,23 @@ class SettingsDialog(tk.Toplevel):
             foreground="#666",
         ).grid(row=10, column=1, columnspan=2, sticky="w")
 
+        ttk.Label(body, text="缓存自动清理：").grid(row=11, column=0, sticky="w", pady=4)
+        cache_row = ttk.Frame(body)
+        cache_row.grid(row=11, column=1, columnspan=2, sticky="w")
+        ttk.Label(cache_row, text="总量上限").pack(side="left")
+        ttk.Spinbox(
+            cache_row, from_=0, to=65536, increment=256, width=8,
+            textvariable=self.cache_max_mb_var,
+        ).pack(side="left", padx=(4, 2))
+        ttk.Label(cache_row, text="MB，保留").pack(side="left")
+        ttk.Spinbox(
+            cache_row, from_=0, to=3650, increment=1, width=6,
+            textvariable=self.cache_max_days_var,
+        ).pack(side="left", padx=(4, 2))
+        ttk.Label(cache_row, text="天（0 表示不限）").pack(side="left")
+
         buttons = ttk.Frame(body)
-        buttons.grid(row=11, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+        buttons.grid(row=12, column=0, columnspan=3, sticky="ew", pady=(12, 0))
         ttk.Button(buttons, text="自动检测", command=self._auto_detect).pack(side="left")
         ttk.Button(buttons, text="测试", command=self._test).pack(side="left", padx=4)
         ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
@@ -16144,7 +16619,7 @@ class SettingsDialog(tk.Toplevel):
 
         self.result_var = tk.StringVar(value="")
         ttk.Label(body, textvariable=self.result_var, foreground="#666").grid(
-            row=12, column=0, columnspan=3, sticky="w", pady=(8, 0)
+            row=13, column=0, columnspan=3, sticky="w", pady=(8, 0)
         )
 
     def _browse_ffdec(self) -> None:
@@ -16287,6 +16762,18 @@ class SettingsDialog(tk.Toplevel):
                 )
                 return
         self.app.cfg.set("export_name_template", template)
+        try:
+            cache_max_mb = int(self.cache_max_mb_var.get())
+            cache_max_days = int(self.cache_max_days_var.get())
+            if cache_max_mb < 0 or cache_max_days < 0:
+                raise ValueError
+        except Exception:
+            messagebox.showerror(
+                "设置", "缓存自动清理参数需为非负整数（0 表示不限）。", parent=self,
+            )
+            return
+        self.app.cfg.set("cache_max_mb", cache_max_mb)
+        self.app.cfg.set("cache_max_age_days", cache_max_days)
         self.app.cfg.save()
 
         self.app.tool = Toolchain(self.app.cfg)
