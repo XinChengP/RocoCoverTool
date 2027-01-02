@@ -46,7 +46,7 @@ import tkinter as tk
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
-from concurrent.futures import ThreadPoolExecutor, as_completed, CancelledError
+from concurrent.futures import ThreadPoolExecutor, as_completed, CancelledError, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
@@ -62,7 +62,7 @@ from map_exporter import MapExporter, MapExportOptions, MapExportError
 
 
 APP_TITLE = "洛克封面工具"
-APP_VERSION = "0.5.1"
+APP_VERSION = "0.6.0"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 PRESETS_PATH = BASE_DIR / "presets.json"
@@ -106,6 +106,15 @@ UI_PREVIEW_BG = "#141821"
 UI_PREVIEW_BAR = "#1d2432"
 UI_PREVIEW_BUTTON = "#2b3548"
 UI_PREVIEW_HOVER = "#3a4760"
+
+EXPORT_AFTER_OPTIONS = (
+    ("不处理", "none"),
+    ("复制到剪贴板", "copy"),
+    ("打开导出目录", "open"),
+    ("复制并打开目录", "both"),
+)
+EXPORT_AFTER_VALUES = {label: value for label, value in EXPORT_AFTER_OPTIONS}
+EXPORT_AFTER_LABELS = {value: label for label, value in EXPORT_AFTER_OPTIONS}
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 FRAME_RE = re.compile(r"Exported frame\s+(\d+)\s*/\s*(\d+)")
@@ -2314,6 +2323,15 @@ class Config:
         "window_geometry": "",
         "paned_sashes": [],
         "log_collapsed": False,
+        "window_topmost": False,
+        "compact_mode": False,
+        "last_queue": [],
+        "download_options": {},
+        "auto_extract_after_download": True,
+        "search_history": {},
+        "recent_downloads": [],
+        "export_name_template": "",
+        "export_after": "none",
     }
 
     def __init__(self):
@@ -2816,7 +2834,8 @@ class Toolchain:
             return None
 
     @staticmethod
-    def _raster_resize(src: Path, dst: Path, max_px: int) -> bool:
+    def _raster_resize(src: Path, dst: Path, max_px: int,
+                       alpha_floor: bool = False) -> bool:
         if not src.is_file() or max_px <= 0:
             return False
         try:
@@ -2829,13 +2848,15 @@ class Toolchain:
                 return False
             w, h = int(nums[0]), int(nums[1])
             scale = min(1.0, max_px / max(w, h))
-            if scale >= 0.999:
+            if scale >= 0.999 and not alpha_floor:
                 shutil.copy2(src, dst)
                 return True
             nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+            resize = ["-filter", "Lanczos", "-resize", f"{nw}x{nh}!"] if scale < 0.999 else []
+            floor = PLAYBACK_ALPHA_FLOOR if alpha_floor else []
             code, _out, _err = Toolchain._static_run_capture([
-                Toolchain._static_magick, str(src), "-filter", "Lanczos",
-                "-resize", f"{nw}x{nh}!", "-depth", "8", str(dst),
+                Toolchain._static_magick, str(src), *resize, *floor,
+                "-depth", "8", str(dst),
             ])
             return code == 0 and dst.is_file()
         except Exception:
@@ -2894,7 +2915,7 @@ class Toolchain:
 
     def render_box(self, svg: Path, out_png: Path,
                    box: tuple[float, float, float, float], target: int,
-                   trim: bool = False) -> tuple[bool, str]:
+                   trim: bool = False, alpha_floor: bool = False) -> tuple[bool, str]:
         """用 SVG viewBox 精确渲染指定区域，避免“先栅格化再放大”导致模糊。"""
         if not self.magick_ok:
             return False, "未配置 ImageMagick（magick.exe）"
@@ -2906,7 +2927,7 @@ class Toolchain:
         target = max(MIN_TARGET, min(MAX_TARGET, int(target)))
         raster = self._svg_image_source(Path(svg))
         if raster is not None:
-            if self._raster_resize(raster, out_png, target):
+            if self._raster_resize(raster, out_png, target, alpha_floor=alpha_floor):
                 return True, "OK"
             return False, "栅格帧缩放失败"
 
@@ -2943,6 +2964,7 @@ class Toolchain:
                 "-density", f"{density:.4f}",
                 str(tmp),
                 "-resize", f"{target}x{target}",
+                *(PLAYBACK_ALPHA_FLOOR if alpha_floor else []),
                 "-depth", "8", str(out_png),
             ]
             code, out, err = self.run_capture(cmd, timeout=600)
@@ -2968,7 +2990,8 @@ class Toolchain:
         return self.render_box(svg, out_png, box, max_px)
 
     def make_onion_png(self, src: Path, out_png: Path,
-                       opacity: float = 0.35) -> tuple[bool, str]:
+                       opacity: float = 0.35,
+                       size: tuple[int, int] | None = None) -> tuple[bool, str]:
         """把播放帧做成半透明蓝色残影，用于洋葱皮对比。"""
         if not self.magick_ok:
             return False, "未配置 ImageMagick（magick.exe）"
@@ -2978,8 +3001,11 @@ class Toolchain:
             self.magick, "-background", "none", str(src),
             "-channel", "A", "-evaluate", "multiply", f"{opacity:.3f}", "+channel",
             "-fill", "#6fb7ff", "-colorize", "22%",
-            "-depth", "8", str(out_png),
         ]
+        if size is not None and size[0] > 0 and size[1] > 0:
+            # 残影要和当前主预览位图同尺寸，才能在 1:1 显示时完全对齐
+            cmd += ["-filter", "Lanczos", "-resize", f"{int(size[0])}x{int(size[1])}!"]
+        cmd += ["-depth", "8", str(out_png)]
         code, out, err = self.run_capture(cmd, timeout=60)
         if code != 0 or not out_png.is_file() or out_png.stat().st_size == 0:
             return False, (err or out or "洋葱皮渲染失败").splitlines()[0][:300]
@@ -3015,8 +3041,8 @@ class Toolchain:
                 int(match.group(3)), int(match.group(4)))
 
     def render_playback_frame(self, svg: Path, out_png: Path, percent: float,
-                              crop_w: int, crop_h: int, crop_x: int, crop_y: int
-                              ) -> tuple[bool, str]:
+                              crop_w: int, crop_h: int, crop_x: int, crop_y: int,
+                              alpha_floor: bool = False) -> tuple[bool, str]:
         """按固定裁剪窗口渲染播放帧，保证所有帧尺寸/位置一致。"""
         if not self.magick_ok:
             return False, "未配置 ImageMagick（magick.exe）"
@@ -3027,7 +3053,8 @@ class Toolchain:
             crop_w / scale,
             crop_h / scale,
         )
-        return self.render_box(svg, out_png, bbox, max(crop_w, crop_h))
+        return self.render_box(svg, out_png, bbox, max(crop_w, crop_h),
+                                alpha_floor=alpha_floor)
 
     def render_export(self, svg: Path, out_png: Path, target: int,
                       trim: bool = True) -> tuple[bool, tuple[int, int], str]:
@@ -3388,7 +3415,7 @@ def playback_cache_dir(anim: SpriteAnimation, cache_root: Path, long_edge: int =
     """播放缓存目录；MOV 导出复用它里面的内容裁剪框。"""
     stat = anim.path.stat()
     key = hashlib.md5(
-        f"v4|{anim.path}|{stat.st_mtime_ns}|{len(anim.frames)}|{long_edge}".encode("utf-8")
+        f"v5|{anim.path}|{stat.st_mtime_ns}|{len(anim.frames)}|{long_edge}".encode("utf-8")
     ).hexdigest()[:12]
     return Path(cache_root) / "playback" / key
 
@@ -3522,18 +3549,54 @@ def compute_uniform_crop(anim: SpriteAnimation, tool: Toolchain,
     return bx, by, bw, bh
 
 
-def playback_crop_for(anim: SpriteAnimation, cache_root: Path) -> tuple[int, int, int, int] | None:
-    """读取播放缓存 meta 里的 crop（画布坐标）；没有就返回 None。"""
-    meta_path = playback_cache_dir(anim, cache_root) / "meta.json"
+PLAYBACK_MIN_EDGE = 320
+PLAYBACK_MAX_EDGE = 1600
+PLAYBACK_PIXEL_BUDGET = 100_000_000
+PLAYBACK_FIT_MAX_FRAMES = 600  # 超过这个帧数不做 Lanczos 适配，直接按原尺寸播放
+# Tk 载入「全透明像素紧挨着不透明像素」的 PNG 极慢（单帧可达数百毫秒甚至数秒），
+# 播放缓存只是预览用，把 alpha 下限抬到 1/255 既看不出来又能快几十倍。
+PLAYBACK_ALPHA_FLOOR = ["-channel", "A", "-fx", "max(a,0.004)"]
+
+
+def playback_anim_meta_path(anim: SpriteAnimation, cache_root: Path) -> Path:
+    """与分辨率无关的动画级播放元信息（内容裁剪框），供高清预览 / 导出复用。"""
+    stat = anim.path.stat()
+    key = hashlib.md5(
+        f"anim|{anim.path}|{stat.st_mtime_ns}|{len(anim.frames)}".encode("utf-8")
+    ).hexdigest()[:12]
+    return Path(cache_root) / "playback" / f"{key}.json"
+
+
+def load_playback_anim_meta(anim: SpriteAnimation, cache_root: Path) -> dict | None:
     try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta = json.loads(
+            playback_anim_meta_path(anim, cache_root).read_text(encoding="utf-8")
+        )
         crop = meta.get("crop")
-        if isinstance(crop, list) and len(crop) == 4:
-            bx, by, bw, bh = (int(v) for v in crop)
-            if bw > 0 and bh > 0:
-                return bx, by, bw, bh
+        if int(meta.get("count", 0)) == len(anim.frames) and isinstance(crop, list) and len(crop) == 4:
+            return meta
     except Exception:
         pass
+    return None
+
+
+def playback_crop_for(anim: SpriteAnimation, cache_root: Path) -> tuple[int, int, int, int] | None:
+    """读取播放缓存 meta 里的 crop（画布坐标）；没有就返回 None。"""
+    meta = load_playback_anim_meta(anim, cache_root)
+    if meta is None:
+        # 兼容旧版按 420px 目录存放的 meta
+        meta_path = playback_cache_dir(anim, cache_root) / "meta.json"
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = None
+    if not isinstance(meta, dict):
+        return None
+    crop = meta.get("crop")
+    if isinstance(crop, list) and len(crop) == 4:
+        bx, by, bw, bh = (int(v) for v in crop)
+        if bw > 0 and bh > 0:
+            return bx, by, bw, bh
     return None
 
 
@@ -3659,6 +3722,7 @@ class PreviewManager:
         self.dir = Path(cache_root) / "preview"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.q: queue.Queue = queue.Queue(maxsize=1)
+        self._native_cache: dict = {}
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 
@@ -3731,9 +3795,29 @@ class PreviewManager:
                             native = self.tool.native_size(render_svg, trim=True)
                         except Exception:
                             native = (0, 0)
-                self.app.post(("preview", token, str(out), native, ""))
+                content_native = self._content_native(render_svg)
+                self.app.post(("preview", token, str(out), native, "", content_native))
             except Exception as exc:
-                self.app.post(("preview", token, "", (0, 0), str(exc)))
+                self.app.post(("preview", token, "", (0, 0), str(exc), (0, 0)))
+
+    def _content_native(self, render_svg: Path) -> tuple[int, int]:
+        """内容包围盒的原生尺寸（与裁剪基准无关，供预计尺寸使用）。"""
+        try:
+            st = render_svg.stat()
+        except Exception:
+            return (0, 0)
+        key = (str(render_svg), st.st_mtime_ns, st.st_size)
+        cached = self._native_cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            size = self.tool.native_size(render_svg, trim=True)
+        except Exception:
+            size = (0, 0)
+        if len(self._native_cache) > 64:
+            self._native_cache.clear()
+        self._native_cache[key] = size
+        return size
 
 
 # ---------------------------------------------------------------------------
@@ -4741,7 +4825,11 @@ class FlaWorker(threading.Thread):
 # ---------------------------------------------------------------------------
 
 class PlaybackFitWorker(threading.Thread):
-    """把播放缓存帧批量缩放到当前预览适配尺寸，供播放时平滑显示。"""
+    """把播放缓存帧批量重采样（Lanczos）到当前显示尺寸，供播放时平滑显示。
+
+    目标可以比源帧小（视口较小时）也可以比源帧大（放大播放且受内存上限约束时），
+    这样 Tk 侧永远不需要做最近邻缩放。
+    """
 
     def __init__(self, app, tool: Toolchain, anim: SpriteAnimation,
                  paths: list[Path], target_w: int, target_h: int,
@@ -4756,30 +4844,58 @@ class PlaybackFitWorker(threading.Thread):
         self.cache_root = Path(cache_root)
         self.stop_event = stop_event
 
+    def _shard(self, out_dir: Path, paths: list[Path]) -> tuple[bool, str]:
+        code, out, err = self.tool.run_capture([
+            self.tool.magick, "mogrify", "-path", str(out_dir),
+            "-filter", "Lanczos",
+            "-resize", f"{self.target_w}x{self.target_h}!",
+            *PLAYBACK_ALPHA_FLOOR,
+            *[str(p) for p in paths],
+        ], timeout=900)
+        return code == 0, (err or out or "")
+
     def run(self) -> None:
         if not self.paths or self.target_w <= 0 or self.target_h <= 0:
             return
         stat = self.anim.path.stat()
+        first = self.paths[0]
+        try:
+            src_w, src_h = _png_dimensions(first)
+        except Exception:
+            src_w, src_h = 0, 0
         key = hashlib.md5(
-            f"v2|{self.anim.path}|{stat.st_mtime_ns}|{len(self.paths)}|"
-            f"{self.target_w}x{self.target_h}".encode("utf-8")
+            f"v4|{self.anim.path}|{stat.st_mtime_ns}|{len(self.paths)}|"
+            f"{src_w}x{src_h}|{self.target_w}x{self.target_h}".encode("utf-8")
         ).hexdigest()[:12]
         out_dir = self.cache_root / "playback_fit" / key
         outputs = [out_dir / p.name for p in self.paths]
+        total = len(outputs)
         try:
-            if not (all(p.is_file() and p.stat().st_size > 0 for p in outputs)):
+            missing = [p for p in self.paths if not (out_dir / p.name).is_file()]
+            if missing:
                 out_dir.mkdir(parents=True, exist_ok=True)
                 if self.stop_event.is_set():
                     return
-                code, out, err = self.tool.run_capture([
-                    self.tool.magick, "mogrify", "-path", str(out_dir),
-                    "-resize", f"{self.target_w}x{self.target_h}!",
-                    *[str(p) for p in self.paths],
-                ], timeout=600)
-                if code != 0 or not all(p.is_file() for p in outputs):
-                    raise RuntimeError(
-                        (err or out or "播放帧适配缩放失败").splitlines()[0][:300]
-                    )
+                # 单个 mogrify 是串行的，按 CPU 数分片并行，长动画也能尽快就绪
+                shards = max(1, min(4, os.cpu_count() or 2, len(missing)))
+                step = math.ceil(len(missing) / shards)
+                groups = [missing[i:i + step] for i in range(0, len(missing), step)]
+                with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+                    pending = {pool.submit(self._shard, out_dir, g) for g in groups}
+                    while pending:
+                        finished, pending = wait(pending, timeout=0.5)
+                        if self.stop_event.is_set():
+                            return
+                        count = sum(1 for p in outputs if p.is_file())
+                        self.app.post(("playback_fit_progress", self.anim, min(count, total), total))
+                        for future in finished:
+                            ok, message = future.result()
+                            if not ok:
+                                raise RuntimeError(
+                                    (message or "播放帧适配缩放失败").splitlines()[0][:300]
+                                )
+                if not all(p.is_file() and p.stat().st_size > 0 for p in outputs):
+                    raise RuntimeError("播放帧适配缩放不完整")
             if self.stop_event.is_set():
                 return
             self.app.post((
@@ -4787,14 +4903,21 @@ class PlaybackFitWorker(threading.Thread):
                 (self.target_w, self.target_h),
             ))
         except Exception as exc:
-            self.app.post(("log", f"播放平滑帧生成失败：{exc}"))
+            self.app.post((
+                "playback_fit_failed", self.anim, (self.target_w, self.target_h), str(exc),
+            ))
 
 
 class PlaybackWorker(threading.Thread):
-    """把选中动画预渲染成一组等尺寸、位置对齐的低清帧，供 Tk 连续播放。"""
+    """把选中动画渲染成一组等尺寸、位置对齐的帧，供 Tk 连续播放。
+
+    传入 viewport 时按「当前预览区域刚好放下」的尺寸 1:1 渲染（而不是固定 420px），
+    这样播放时不需要任何最近邻放大；受总像素预算约束，长动画会自动降低分辨率。
+    """
 
     def __init__(self, app, tool: Toolchain, anim: SpriteAnimation, cache_root: Path,
-                 stop_event: threading.Event, long_edge: int = 420):
+                 stop_event: threading.Event, long_edge: int | None = None,
+                 viewport: tuple[int, int] | None = None, zoom: float = 1.0):
         super().__init__(daemon=True)
         self.app = app
         self.tool = tool
@@ -4802,6 +4925,24 @@ class PlaybackWorker(threading.Thread):
         self.cache_root = Path(cache_root)
         self.stop_event = stop_event
         self.long_edge = long_edge
+        self.viewport = viewport
+        self.zoom = max(1.0, float(zoom or 1.0))
+        self.requested_edge: float | None = None
+
+    def _derive_long_edge(self, bw: float, bh: float, count: int) -> int:
+        if not self.viewport:
+            return int(self.long_edge or 420)
+        bw = max(1.0, float(bw))
+        bh = max(1.0, float(bh))
+        scale = min(self.viewport[0] / bw, self.viewport[1] / bh) * self.zoom
+        edge = max(bw, bh) * max(scale, 0.0001)
+        self.requested_edge = edge
+        # 总像素预算：帧数越多，单帧分辨率上限越低
+        per_frame = PLAYBACK_PIXEL_BUDGET / max(1, count)
+        area = edge * edge * (bw * bh) / (max(bw, bh) ** 2)
+        if area > per_frame and area > 0:
+            edge *= math.sqrt(per_frame / area)
+        return int(max(PLAYBACK_MIN_EDGE, min(PLAYBACK_MAX_EDGE, round(edge))))
 
     def _cache_dir(self) -> Path:
         return playback_cache_dir(self.anim, self.cache_root, self.long_edge)
@@ -4809,29 +4950,107 @@ class PlaybackWorker(threading.Thread):
     def _frame_paths(self, out_dir: Path) -> list[Path]:
         return [out_dir / f"{i + 1:04d}.png" for i in range(len(self.anim.frames))]
 
+    def _use_cache(self) -> list[Path] | None:
+        if self.long_edge is None:
+            return None
+        out_dir = self._cache_dir()
+        paths = self._frame_paths(out_dir)
+        try:
+            meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
+            if (int(meta.get("count", 0)) == len(self.anim.frames)
+                    and int(meta.get("long_edge", 0)) == self.long_edge
+                    and all(p.is_file() and p.stat().st_size > 0 for p in paths)):
+                return paths
+        except Exception:
+            pass
+        return None
+
+    def _post_ready(self, paths: list[Path]) -> None:
+        self.app.post((
+            "playback_ready", self.anim, [str(p) for p in paths],
+            self.requested_edge,
+        ))
+
+    @staticmethod
+    def _work_dir(out_dir: Path) -> Path:
+        """每个线程先渲染到自己的临时目录，完成后再整体换入，避免并发/取消时互相覆盖。"""
+        return out_dir.parent / f"{out_dir.name}.tmp-{threading.get_ident() & 0xFFFF}"
+
+    def _commit(self, work_dir: Path, out_dir: Path) -> None:
+        # 旧目录先整体改名挪开再换入新目录，尽量缩短「目录不存在」的窗口；
+        # 正在被 Tk 读取的文件会让改名失败，此时退回到逐个删除。
+        old_dir = out_dir.with_name(f"{out_dir.name}.old-{threading.get_ident() & 0xFFFF}")
+        shutil.rmtree(old_dir, ignore_errors=True)
+        if out_dir.exists():
+            try:
+                os.replace(out_dir, old_dir)
+            except OSError:
+                shutil.rmtree(out_dir, ignore_errors=True)
+        try:
+            os.replace(work_dir, out_dir)
+        except OSError:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            for item in work_dir.iterdir():
+                shutil.move(str(item), str(out_dir / item.name))
+            shutil.rmtree(work_dir, ignore_errors=True)
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+    def _cleanup_stale_temp(self) -> None:
+        try:
+            root = Path(self.cache_root) / "playback"
+            now = time.time()
+            for pattern in ("*.tmp-*", "*.old-*"):
+                for item in root.glob(pattern):
+                    try:
+                        if item.is_dir() and now - item.stat().st_mtime > 3600:
+                            shutil.rmtree(item, ignore_errors=True)
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+
+    def _write_meta(self, out_dir: Path, canvas_w: int, canvas_h: int,
+                    crop: tuple[int, int, int, int], mode: str) -> None:
+        meta = {
+            "source": str(self.anim.path),
+            "count": len(self.anim.frames),
+            "long_edge": self.long_edge,
+            "requested_edge": self.requested_edge,
+            "canvas": [canvas_w, canvas_h],
+            "crop": list(crop),
+            "mode": mode,
+            "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        try:
+            (out_dir / "meta.json").write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8",
+            )
+            anim_meta_path = playback_anim_meta_path(self.anim, self.cache_root)
+            anim_meta_path.parent.mkdir(parents=True, exist_ok=True)
+            anim_meta_path.write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8",
+            )
+        except Exception:
+            pass
+
     def run(self) -> None:
         n = len(self.anim.frames)
         if n == 0 or self.stop_event.is_set():
             return
-        out_dir = self._cache_dir()
-        meta_path = out_dir / "meta.json"
-        paths = self._frame_paths(out_dir)
+        self._cleanup_stale_temp()
+
+        # 已知裁剪框时可以先算出目标分辨率，直接命中缓存
+        if self.long_edge is None:
+            cached_meta = load_playback_anim_meta(self.anim, self.cache_root)
+            if cached_meta is not None:
+                crop = cached_meta["crop"]
+                self.long_edge = self._derive_long_edge(crop[2], crop[3], n)
+        paths = self._use_cache()
+        if paths is not None:
+            self._post_ready(paths)
+            return
 
         try:
-            if meta_path.is_file():
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                if (int(meta.get("count", 0)) == n
-                        and int(meta.get("long_edge", 0)) == self.long_edge
-                        and all(p.is_file() and p.stat().st_size > 0 for p in paths)):
-                    self.app.post(("playback_ready", self.anim, [str(p) for p in paths]))
-                    return
-        except Exception:
-            pass
-
-        try:
-            if out_dir.exists():
-                shutil.rmtree(out_dir, ignore_errors=True)
-            out_dir.mkdir(parents=True, exist_ok=True)
             stripped_dir = self.cache_root / "preview" / "stripped"
 
             raster_sources = [self.tool._svg_image_source(f) for f in self.anim.frames]
@@ -4841,29 +5060,35 @@ class PlaybackWorker(threading.Thread):
                 if canvas_w < 2 or canvas_h < 2:
                     canvas_w, canvas_h = 960, 560
                 bx, by, bw, bh = 0, 0, canvas_w, canvas_h
+                if self.long_edge is None:
+                    self.long_edge = self._derive_long_edge(bw, bh, n)
+                paths = self._use_cache()
+                if paths is not None:
+                    self._post_ready(paths)
+                    return
+                out_dir = self._cache_dir()
+                work_dir = self._work_dir(out_dir)
+                shutil.rmtree(work_dir, ignore_errors=True)
+                work_dir.mkdir(parents=True, exist_ok=True)
+                work_paths = self._frame_paths(work_dir)
                 self.app.post(("playback_progress", self.anim, n, n * 2))
-                scale = self.long_edge / max(bw, bh)
-                out_w = max(1, int(round(bw * scale)))
-                out_h = max(1, int(round(bh * scale)))
                 for index, src in enumerate(raster_sources):
                     if self.stop_event.is_set():
+                        shutil.rmtree(work_dir, ignore_errors=True)
                         return
-                    ok = self.tool._raster_resize(src, paths[index], self.long_edge)
+                    ok = self.tool._raster_resize(src, work_paths[index], self.long_edge,
+                                                 alpha_floor=True)
                     if not ok:
                         raster_mode = False
                         break
                     if index % 8 == 0 or index == n - 1:
                         self.app.post(("playback_progress", self.anim, n + index + 1, n * 2))
                 if raster_mode:
-                    meta_path.write_text(json.dumps({
-                        "count": n,
-                        "long_edge": self.long_edge,
-                        "crop": [bx, by, bw, bh],
-                        "mode": "raster",
-                        "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    }, ensure_ascii=False, indent=2), encoding="utf-8")
-                    self.app.post(("playback_ready", self.anim, [str(p) for p in paths]))
+                    self._write_meta(work_dir, canvas_w, canvas_h, (bx, by, bw, bh), "raster")
+                    self._commit(work_dir, out_dir)
+                    self._post_ready(self._frame_paths(out_dir))
                     return
+                shutil.rmtree(work_dir, ignore_errors=True)
 
             total_steps = n * 2
             stripped: list[Path] = []
@@ -4935,6 +5160,19 @@ class PlaybackWorker(threading.Thread):
             else:
                 bx, by, bw, bh = 0, 0, canvas_w, canvas_h
 
+            # 裁剪框确定后才知道画面比例，此时再决定渲染分辨率
+            if self.long_edge is None:
+                self.long_edge = self._derive_long_edge(bw, bh, n)
+            out_dir = self._cache_dir()
+            cached = self._use_cache()
+            if cached is not None:
+                self._post_ready(cached)
+                return
+            work_dir = self._work_dir(out_dir)
+            shutil.rmtree(work_dir, ignore_errors=True)
+            work_dir.mkdir(parents=True, exist_ok=True)
+            work_paths = self._frame_paths(work_dir)
+
             percent = self.long_edge / max(bw, bh) * 100.0
             out_w = max(1, int(round(bw * percent / 100.0)))
             out_h = max(1, int(round(bh * percent / 100.0)))
@@ -4949,16 +5187,18 @@ class PlaybackWorker(threading.Thread):
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = {}
                 for index, svg in enumerate(stripped):
-                    out_png = paths[index]
+                    out_png = work_paths[index]
                     futures[pool.submit(
                         self.tool.render_playback_frame,
                         svg, out_png, percent, out_w, out_h, crop_x, crop_y,
+                        alpha_floor=True,
                     )] = out_png
                 done = 0
                 for future in as_completed(futures):
                     if self.stop_event.is_set():
                         for pending in futures:
                             pending.cancel()
+                        shutil.rmtree(work_dir, ignore_errors=True)
                         return
                     done += 1
                     ok, msg = future.result()
@@ -4969,26 +5209,20 @@ class PlaybackWorker(threading.Thread):
                     self.app.post(("playback_progress", self.anim, n + done, total_steps))
 
             if rendered == 0:
+                shutil.rmtree(work_dir, ignore_errors=True)
                 self.app.post(("playback_error", self.anim, "没有成功渲染任何播放帧"))
                 return
             if self.stop_event.is_set():
+                shutil.rmtree(work_dir, ignore_errors=True)
                 return
-            if not all(p.is_file() and p.stat().st_size > 0 for p in paths):
+            if not all(p.is_file() and p.stat().st_size > 0 for p in work_paths):
+                shutil.rmtree(work_dir, ignore_errors=True)
                 self.app.post(("playback_error", self.anim, "播放帧不完整，请重试"))
                 return
 
-            meta_path.write_text(
-                json.dumps({
-                    "source": str(self.anim.path),
-                    "count": n,
-                    "long_edge": self.long_edge,
-                    "canvas": [canvas_w, canvas_h],
-                    "crop": [bx, by, bw, bh],
-                    "created": time.strftime("%Y-%m-%d %H:%M:%S"),
-                }, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            self.app.post(("playback_ready", self.anim, [str(p) for p in paths]))
+            self._write_meta(work_dir, canvas_w, canvas_h, (bx, by, bw, bh), "vector")
+            self._commit(work_dir, out_dir)
+            self._post_ready(self._frame_paths(out_dir))
         except Exception as exc:
             self.app.post(("playback_error", self.anim, str(exc)))
 
@@ -5011,6 +5245,7 @@ class PreviewView(tk.Canvas):
         self._display_photo: tk.PhotoImage | None = None
         self._display_onion: tk.PhotoImage | None = None
         self._display_scale = 0.0
+        self._fast_render = False
         self.zoom = 1.0
         self.pan_x = 0.0
         self.pan_y = 0.0
@@ -5020,7 +5255,8 @@ class PreviewView(tk.Canvas):
         self._checker_key = None
         self._drag_start = None
         self._pointer = None
-        self._display_cache: dict[tuple[int, int, int, int, int, int, int, int], tk.PhotoImage] = {}
+        self._pending_anchor: tuple[float, float, float, float] | None = None
+        self._display_cache: dict[tuple[int, int, int, int, int], tk.PhotoImage] = {}
         self._last_viewport_key: tuple[int, ...] | None = None
         self._image_item = self.create_image(
             0, 0, anchor="nw", state="hidden"
@@ -5060,6 +5296,7 @@ class PreviewView(tk.Canvas):
         self._display_onion = None
         self._display_cache.clear()
         self._last_viewport_key = None
+        self._pending_anchor = None
         self.itemconfigure(self._image_item, image="", state="hidden")
         self.itemconfigure(self._onion_item, image="", state="hidden")
         self.itemconfigure(
@@ -5072,7 +5309,8 @@ class PreviewView(tk.Canvas):
     def set_photo(self, photo: tk.PhotoImage, reset: bool = False,
                   source_path: Path | None = None,
                   fast: bool = False,
-                  keep_native: bool = False) -> None:
+                  keep_native: bool = False,
+                  native: tuple[int, int] | None = None) -> None:
         old_photo = self.photo
         old_display = self._display_photo
         fast_changed = (
@@ -5089,35 +5327,58 @@ class PreviewView(tk.Canvas):
         new_size = (photo.width(), photo.height())
         self.photo = photo
         self.photo_path = Path(source_path) if source_path else None
-        if not keep_native or self.native_w <= 0 or self.native_h <= 0:
-            self.native_w = photo.width()
-            self.native_h = photo.height()
+        if native is not None and native[0] > 0 and native[1] > 0:
+            new_native = (int(native[0]), int(native[1]))
+        elif keep_native and self.native_w > 0 and self.native_h > 0:
+            new_native = (self.native_w, self.native_h)
+        else:
+            new_native = new_size
+        native_changed = new_native != (self.native_w, self.native_h)
+        self.native_w, self.native_h = new_native
+        keep_anchor = keep_native or native is not None
+        if not keep_anchor:
+            self._pending_anchor = None
         if reset:
             self.zoom = 1.0
             self.pan_x = 0.0
             self.pan_y = 0.0
+            self._pending_anchor = None
         self.itemconfigure(self._text_item, text="", state="hidden")
         if fast_changed:
+            # 同尺寸位图（如播放适配帧）替换：按真实显示比例居中 1:1 显示
+            self._display_scale = photo.width() / max(1, self.native_w)
+            dx = (self.winfo_width() - photo.width()) / 2
+            dy = (self.winfo_height() - photo.height()) / 2
             self.itemconfigure(
                 self._image_item, image=photo, state="normal"
             )
-            self.coords(self._image_item, 0, 0)
+            self.coords(self._image_item, dx, dy)
             self.tag_raise(self._image_item)
-            self._display_scale = 1.0
             self._display_photo = None
             self._display_cache.clear()
         else:
-            self._redraw()
-        if reset or old_size != new_size:
+            if not fast:
+                # 缓存按 photo 的 id 索引，换图后 id 可能被复用，整图替换时清掉
+                self._display_cache.clear()
+            self._fast_render = bool(fast)
+            try:
+                self._redraw()
+            finally:
+                self._fast_render = False
+            if keep_native and self._pending_anchor is not None:
+                # 高清位图到达：此时真实显示比例才变成请求的比例，用它重新对齐锚点
+                self._apply_pending_anchor()
+        if reset or old_size != new_size or native_changed:
             self._notify_zoom()
         del old_photo, old_display
 
     def set_photo_keep_view(self, photo: tk.PhotoImage,
-                            source_path: Path | None = None) -> None:
+                            source_path: Path | None = None,
+                            native: tuple[int, int] | None = None) -> None:
         """替换成高清源，但保持当前显示尺寸、缩放和位置不变。"""
         self.set_photo(
             photo, reset=False, source_path=source_path,
-            fast=False, keep_native=True,
+            fast=False, keep_native=True, native=native,
         )
 
     def set_photo_fast(self, photo: tk.PhotoImage,
@@ -5125,19 +5386,26 @@ class PreviewView(tk.Canvas):
         """播放时直接显示当前帧；缩放/平移状态沿用上次结果。"""
         self.photo = photo
         self.photo_path = Path(source_path) if source_path else None
+        self._pending_anchor = None
         self.native_w = photo.width()
         self.native_h = photo.height()
         self.itemconfigure(self._text_item, state="hidden")
-        if (abs(self.zoom - 1.0) < 0.01
+        width = max(1, self.winfo_width())
+        height = max(1, self.winfo_height())
+        fit = max(0.0001, self._fit_scale())
+        scale = fit * self.zoom
+        iw = max(1, int(round(photo.width() * scale)))
+        ih = max(1, int(round(photo.height() * scale)))
+        # 只有当这帧本身就是按当前显示尺寸预渲染的（适配帧）时才能原样贴出；
+        # 否则走播放专用的快速路径，画面才会和视口对齐。
+        native_matches = (
+            abs(iw - photo.width()) <= 1 and abs(ih - photo.height()) <= 1
+        )
+        if (native_matches
                 and abs(self.pan_x) < 0.5 and abs(self.pan_y) < 0.5):
-            width = max(1, self.winfo_width())
-            height = max(1, self.winfo_height())
-            fit = max(0.0001, self._fit_scale())
-            iw = max(1, int(round(photo.width() * fit)))
-            ih = max(1, int(round(photo.height() * fit)))
             self.itemconfigure(self._image_item, image=photo, state="normal")
             self.coords(self._image_item, (width - iw) / 2, (height - ih) / 2)
-            self._display_scale = fit
+            self._display_scale = scale
             self._display_photo = None
         else:
             self.set_photo(photo, source_path=source_path, fast=True)
@@ -5167,6 +5435,7 @@ class PreviewView(tk.Canvas):
         self.zoom = 1.0
         self.pan_x = 0.0
         self.pan_y = 0.0
+        self._pending_anchor = None
         self._redraw()
         self._notify_zoom()
 
@@ -5180,6 +5449,7 @@ class PreviewView(tk.Canvas):
         self.zoom = max(0.2, min(8.0, 1.0 / fit))
         self.pan_x = 0.0
         self.pan_y = 0.0
+        self._pending_anchor = None
         self._redraw()
         self._notify_zoom()
 
@@ -5214,17 +5484,20 @@ class PreviewView(tk.Canvas):
         width = max(1, self.winfo_width())
         height = max(1, self.winfo_height())
         image_x = image_y = 0.0
-        if (old_scale > 0 and anchor_x is not None and anchor_y is not None):
+        anchored = (
+            old_scale > 0 and anchor_x is not None and anchor_y is not None
+        )
+        if anchored:
             image_x = (anchor_x - width / 2 - self.pan_x) / old_scale
             image_y = (anchor_y - height / 2 - self.pan_y) / old_scale
         self.zoom = max(0.2, min(8.0, self.zoom * factor))
+        # 位图始终按 1:1 显示，缩放后的高清位图异步渲染好再替换进来；
+        # 真实显示比例要等新位图到达才变化，先把缩放锚点记下来。
+        self._pending_anchor = (
+            (float(anchor_x), float(anchor_y), image_x, image_y)
+            if anchored else None
+        )
         self._redraw()
-        if (anchor_x is not None and anchor_y is not None
-                and self._display_scale > 0):
-            new_scale = self._display_scale
-            self.pan_x = anchor_x - width / 2 - image_x * new_scale
-            self.pan_y = anchor_y - height / 2 - image_y * new_scale
-            self._redraw()
         self._notify_zoom()
 
     def zoom_percent(self) -> int | None:
@@ -5242,7 +5515,21 @@ class PreviewView(tk.Canvas):
         if self.on_zoom_start is not None:
             self.on_zoom_start()
 
+    def _apply_pending_anchor(self) -> None:
+        pending = self._pending_anchor
+        self._pending_anchor = None
+        if pending is None or self.photo is None or self._display_scale <= 0:
+            return
+        ax, ay, image_x, image_y = pending
+        width = max(1, self.winfo_width())
+        height = max(1, self.winfo_height())
+        new_scale = self._display_scale
+        self.pan_x = ax - width / 2 - image_x * new_scale
+        self.pan_y = ay - height / 2 - image_y * new_scale
+        self._redraw()
+
     def _on_configure(self, _event=None) -> None:
+        self._pending_anchor = None
         self._redraw()
         self._notify_zoom()
 
@@ -5255,51 +5542,31 @@ class PreviewView(tk.Canvas):
         ih = max(1, self.native_h or self.photo.height())
         return min(1.0, available_w / iw, available_h / ih)
 
-    def _scale_ratio(self, scale: float) -> tuple[int, int]:
-        if abs(scale - 1.0) < 0.01:
-            return 1, 1
-        best = None
-        if scale >= 1.0:
-            for q in range(1, 9):
-                p = max(q, int(round(scale * q)))
-                if p > 32:
-                    continue
-                error = abs(p / q - scale)
-                if best is None or error < best[0]:
-                    best = (error, p, q)
-        else:
-            for q in range(2, 21):
-                p = max(1, int(round(scale * q)))
-                if p >= q or p > 16:
-                    continue
-                error = abs(p / q - scale)
-                if best is None or error < best[0]:
-                    best = (error, p, q)
-        if best is None:
-            p = max(1, int(round(scale)))
-            return p, 1
-        return best[1], best[2]
-
     def _render_viewport(self, photo: tk.PhotoImage,
                          native_w: int, native_h: int,
                          scale: float, width: int, height: int,
                          pan_x: float, pan_y: float
                          ) -> tuple[tk.PhotoImage | None, float, float, float]:
-        """只裁剪并缩放当前画布可见区域，避免高倍时生成整张超大图。"""
+        """只裁剪并 1:1 显示当前画布可见区域。
+
+        Tk 的 photo copy 只有最近邻的整数 zoom / subsample；两者组合是先把源像素
+        抽样、再放大，任意非整数比例都会出现大块马赛克。这里始终按位图原始像素
+        1:1 贴出，缩放所需的高质量位图由上层按目标显示尺寸（矢量重渲染或
+        Lanczos 适配帧）异步替换进来。
+        """
         nw = max(1, native_w)
         nh = max(1, native_h)
         if scale <= 0 or photo.width() <= 0 or photo.height() <= 0:
             return None, 0, 0, scale
         fx = photo.width() / nw
         fy = photo.height() / nh
-        p, q = self._scale_ratio(scale / max(0.0001, fx))
-        actual_scale = (p / q) * fx
+        actual_scale = fx
         ox = width / 2 + pan_x - nw * actual_scale / 2
-        oy = height / 2 + pan_y - nh * actual_scale / 2
+        oy = height / 2 + pan_y - nh * fy / 2
         lx1 = max(0.0, -ox / actual_scale)
-        ly1 = max(0.0, -oy / actual_scale)
+        ly1 = max(0.0, -oy / max(0.0001, fy))
         lx2 = min(float(nw), (width - ox) / actual_scale)
-        ly2 = min(float(nh), (height - oy) / actual_scale)
+        ly2 = min(float(nh), (height - oy) / max(0.0001, fy))
         if lx2 <= lx1 or ly2 <= ly1:
             return None, 0, 0, actual_scale
         sx1 = max(0, int(math.floor(lx1 * fx)))
@@ -5310,22 +5577,19 @@ class PreviewView(tk.Canvas):
         ch = sy2 - sy1
         if cw <= 0 or ch <= 0:
             return None, 0, 0, actual_scale
-        out_w = max(1, int(round(cw * p / q)))
-        out_h = max(1, int(round(ch * p / q)))
-        dx = ox + (sx1 / fx) * actual_scale
-        dy = oy + (sy1 / fy) * actual_scale
-        cache_key = (
-            id(photo), sx1, sy1, sx2, sy2, p, q, out_w, out_h
-        )
+        if sx1 == 0 and sy1 == 0 and cw == photo.width() and ch == photo.height():
+            return photo, ox, oy, actual_scale
+        dx = ox + sx1
+        dy = oy + sy1
+        cache_key = (id(photo), sx1, sy1, sx2, sy2)
         dest = self._display_cache.get(cache_key)
         if dest is not None:
             return dest, dx, dy, actual_scale
-        dest = tk.PhotoImage(width=out_w, height=out_h)
+        dest = tk.PhotoImage(width=cw, height=ch)
         try:
             self.tk.call(
                 str(dest), "copy", str(photo),
                 "-from", sx1, sy1, sx2, sy2,
-                "-zoom", p, p, "-subsample", q, q,
                 "-to", 0, 0,
             )
         except tk.TclError:
@@ -5338,7 +5602,9 @@ class PreviewView(tk.Canvas):
     def display_target_size(self) -> tuple[int, int]:
         if self.photo is None:
             return 0, 0
-        scale = self._display_scale or self._fit_scale() * self.zoom
+        # 逻辑目标比例：位图始终 1:1 显示，实际显示比例由送达的位图决定，
+        # 不能反过来用 _display_scale 算目标，否则请求尺寸会跟着旧位图漂移。
+        scale = self._fit_scale() * self.zoom
         return (
             max(1, int(round((self.native_w or self.photo.width()) * scale))),
             max(1, int(round((self.native_h or self.photo.height()) * scale))),
@@ -5426,6 +5692,7 @@ class PreviewView(tk.Canvas):
 
     def _start_pan(self, event) -> None:
         if self.photo is not None:
+            self._pending_anchor = None
             self._drag_start = (event.x, event.y, self.pan_x, self.pan_y)
             self.configure(cursor="fleur")
 
@@ -5509,20 +5776,37 @@ class App(tk.Tk):
         self.frame_var = tk.IntVar(value=1)
         self.frame_scale_var = tk.DoubleVar(value=1)
         self.status_var = tk.StringVar(value="就绪")
-        self.auto_hd_var = tk.BooleanVar(value=False)
+        self.topmost_var = tk.BooleanVar(
+            value=bool(self.cfg.get("window_topmost", False))
+        )
+        self.compact_var = tk.BooleanVar(
+            value=bool(self.cfg.get("compact_mode", False))
+        )
+        self.export_after_var = tk.StringVar(
+            value=EXPORT_AFTER_LABELS.get(
+                str(self.cfg.get("export_after", "none")), "不处理"
+            )
+        )
 
         self.preview_token = 0
         self.preview_exact_seq = -1
         self.preview_uses_playback = False
+        # 当前显示的位图身份 (动画路径字符串, 帧序号, 是否精确预览)，用于判断是否要重新高清渲染
+        self.preview_shown: tuple[str, int, bool] | None = None
         self.hd_seq = 0
         self.hd_after = None
         self.hd_key = None
         self._preview_after = None
+        # 当前动画的裁剪框记忆：(动画路径, 帧数, 裁剪框)；播放帧重建期间
+        # 裁剪元数据会短暂缺失，用记忆值保持预览基准稳定。
+        self._crop_cache: tuple[tuple[str, int], tuple[int, int, int, int]] | None = None
         self.play_frames: list[tk.PhotoImage] = []
         self.play_fit_frames: list[tk.PhotoImage] = []
         self.play_fit_paths: list[str] = []
         self.play_fit_anim: Path | None = None
         self.play_fit_size: tuple[int, int] | None = None
+        self.play_fit_busy_size: tuple[int, int] | None = None
+        self.play_fit_failed_size: tuple[int, int] | None = None
         self.play_fit_stop = threading.Event()
         self.play_ready = False
         self.play_anim_path: Path | None = None
@@ -5530,6 +5814,9 @@ class App(tk.Tk):
         self.play_requested = False
         self._play_after = None
         self.play_interval = 41
+        self.play_request_edge: float | None = None
+        self._play_fit_after: str | None = None
+        self._play_recheck_after: str | None = None
         self.playback_stop = threading.Event()
         self.playback_worker: PlaybackWorker | None = None
         self.play_paths: list[str] = []
@@ -5551,6 +5838,12 @@ class App(tk.Tk):
         self.pending_manifests: list[tuple[Path, dict]] | None = None
         self.pending_quick_action: tuple[str, Path] | None = None
         self.material_dialog: MaterialDownloadDialog | None = None
+        self._cover_pipeline: dict | None = None
+        self._pending_auto_extract: list[SwfJob] | None = None
+        self._auto_locate_after_extract: SwfJob | None = None
+        self._last_export_outputs: list[Path] = []
+        self._pane_left = None
+        self._pane_middle = None
 
         self._build_style()
         self._build_menu()
@@ -5575,6 +5868,9 @@ class App(tk.Tk):
         self._drop_lock = threading.Lock()
         self._setup_drag_drop()
         self.after(150, self._poll_dropped_paths)
+        self.after(800, self._offer_restore_queue)
+        if self.topmost_var.get():
+            self.after(250, self._on_topmost_toggle)
 
     def _apply_saved_geometry(self, screen_w: int, screen_h: int) -> None:
         saved = str(self.cfg.get("window_geometry") or "").strip()
@@ -6153,6 +6449,8 @@ class App(tk.Tk):
         left = ttk.Frame(paned)
         middle = ttk.Frame(paned)
         right = ttk.Frame(paned)
+        self._pane_left = left
+        self._pane_middle = middle
         paned.add(left, weight=2)
         paned.add(middle, weight=2)
         paned.add(right, weight=4)
@@ -6163,6 +6461,8 @@ class App(tk.Tk):
         self._build_log_pane()
 
         self.after(500, lambda: self._set_sashes(paned))
+        if self.compact_var.get():
+            self._apply_compact_mode(True)
 
         self.bind("<Control-o>", lambda _e: self.add_swfs())
         self.bind("<Control-f>", lambda _e: self.add_folder())
@@ -6182,6 +6482,133 @@ class App(tk.Tk):
         self.bind("<Control-Shift-F>", lambda _e: self.open_global_search())
         self.bind("<Control-bracketleft>", lambda _e: self._set_range_boundary("start"))
         self.bind("<Control-bracketright>", lambda _e: self._set_range_boundary("end"))
+        self.bind("<Control-e>", lambda _e: self.export_current())
+        self.bind("<Control-E>", lambda _e: self.export_current())
+        self.bind("<Key-f>", self._on_f_key)
+        self.bind("<Key-F>", self._on_f_key)
+        self.bind("<Up>", lambda _e: self._on_anim_arrow(-1))
+        self.bind("<Down>", lambda _e: self._on_anim_arrow(1))
+
+    def _typing_widget_has_focus(self) -> bool:
+        try:
+            widget = self.focus_get()
+        except Exception:
+            return True
+        return isinstance(widget, (
+            tk.Entry, ttk.Entry, tk.Text, tk.Spinbox, ttk.Spinbox, ttk.Combobox,
+        ))
+
+    def _on_f_key(self, _event=None):
+        if self._typing_widget_has_focus() or self.busy:
+            return None
+        if self.current_anim is None:
+            self.status_var.set("先选择一个动画，再按 F 收藏")
+            return "break"
+        self.toggle_favorite()
+        return "break"
+
+    def _step_animation(self, delta: int):
+        children = self.anim_tree.get_children()
+        if not children or self.busy:
+            return None
+        selected = self.anim_tree.selection()
+        current = children.index(selected[0]) if selected and selected[0] in children else -1
+        if current < 0:
+            index = 0 if delta > 0 else len(children) - 1
+        else:
+            index = max(0, min(len(children) - 1, current + delta))
+        iid = children[index]
+        self.anim_tree.selection_set(iid)
+        self.anim_tree.focus(iid)
+        self.anim_tree.see(iid)
+        return "break"
+
+    def _on_anim_arrow(self, delta: int, _event=None):
+        try:
+            widget = self.focus_get()
+        except Exception:
+            widget = None
+        if widget is self.anim_tree:
+            return None
+        if self._typing_widget_has_focus():
+            return None
+        return self._step_animation(delta)
+
+    # -- 窗口置顶 / 紧凑模式 ------------------------------------------
+
+    def _on_topmost_toggle(self) -> None:
+        topmost = bool(self.topmost_var.get())
+        try:
+            self.attributes("-topmost", topmost)
+        except Exception:
+            pass
+        self.cfg.set("window_topmost", topmost)
+
+    def _on_compact_toggle(self) -> None:
+        compact = bool(self.compact_var.get())
+        self._apply_compact_mode(compact)
+        self.cfg.set("compact_mode", compact)
+        self.status_var.set(
+            "已切换到紧凑模式（视图菜单可恢复）" if compact else "已退出紧凑模式"
+        )
+
+    def _apply_compact_mode(self, compact: bool) -> None:
+        paned = getattr(self, "paned", None)
+        left = getattr(self, "_pane_left", None)
+        middle = getattr(self, "_pane_middle", None)
+        if paned is None or left is None or middle is None:
+            return
+        try:
+            names = [str(name) for name in paned.panes()]
+            if compact:
+                if str(left) in names:
+                    paned.forget(left)
+                if str(middle) in names:
+                    paned.forget(middle)
+            else:
+                if str(left) not in names:
+                    paned.insert(0, left, weight=2)
+                if str(middle) not in names:
+                    paned.insert(1, middle, weight=2)
+                self.after(60, lambda: self._set_sashes(paned))
+        except Exception as exc:
+            self.log(f"切换紧凑模式失败：{exc}")
+
+    # -- 会话恢复 -----------------------------------------------------
+
+    def _offer_restore_queue(self) -> None:
+        try:
+            if not self.winfo_exists():
+                return
+        except Exception:
+            return
+        saved = self.cfg.get("last_queue") or []
+        paths: list[Path] = []
+        if isinstance(saved, list):
+            for item in saved:
+                try:
+                    candidate = Path(str(item))
+                    if candidate.is_file():
+                        paths.append(candidate)
+                except Exception:
+                    continue
+        if not paths:
+            if saved:
+                self.cfg.set("last_queue", [])
+            return
+        if not messagebox.askyesno(
+            APP_TITLE,
+            f"上次关闭时队列里有 {len(paths)} 个文件，是否恢复？",
+            parent=self,
+        ):
+            self.cfg.set("last_queue", [])
+            self.cfg.save()
+            return
+        for candidate in paths:
+            self.add_job(candidate)
+        self.refresh_queue_summary()
+        self.log(f"已恢复上次队列：{len(paths)} 个文件")
+        self.status_var.set(f"已恢复上次队列：{len(paths)} 个文件")
 
     def _on_space_key(self, _event=None):
         try:
@@ -6337,8 +6764,24 @@ class App(tk.Tk):
         tool_menu.add_command(label="清空缓存", command=self.clear_cache)
         menubar.add_cascade(label="工具", menu=tool_menu)
 
+        view_menu = tk.Menu(menubar, tearoff=0)
+        view_menu.add_checkbutton(
+            label="窗口置顶", variable=self.topmost_var,
+            command=self._on_topmost_toggle,
+        )
+        view_menu.add_checkbutton(
+            label="紧凑模式（仅保留预览与导出）", variable=self.compact_var,
+            command=self._on_compact_toggle,
+        )
+        view_menu.add_separator()
+        view_menu.add_command(
+            label="展开 / 收起运行日志", command=self._toggle_log,
+        )
+        menubar.add_cascade(label="视图", menu=view_menu)
+
         help_menu = tk.Menu(menubar, tearoff=0)
         help_menu.add_command(label="使用说明", command=self.show_help)
+        help_menu.add_command(label="快捷键一览…", command=self.show_shortcuts)
         help_menu.add_command(label="关于", command=self.show_about)
         menubar.add_cascade(label="帮助", menu=help_menu)
 
@@ -6384,21 +6827,21 @@ class App(tk.Tk):
         ToolTip(self.btn_map, "把地图 SWF 导出为可无缝循环的 MOV 视频")
         ToolTip(self.btn_settings, "设置 FFDec、ImageMagick、FFmpeg 等工具路径")
 
-        out_box = ttk.LabelFrame(bar, text="输出位置", padding=(10, 6, 10, 8))
-        out_box.grid(row=1, column=0, columnspan=7, sticky="ew", pady=(8, 0))
+        out_box = ttk.Frame(bar)
+        out_box.grid(row=1, column=0, columnspan=7, sticky="ew", pady=(6, 0))
         out_box.columnconfigure(5, weight=1)
-
+        ttk.Label(out_box, text="输出：", style="Muted.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
         self.chk_source_output = ttk.Checkbutton(
             out_box, text="保存到源文件目录", variable=self.source_mode_var,
             command=self._on_output_mode_change,
         )
-        self.chk_source_output.grid(row=0, column=0, sticky="w", padx=(0, 8))
-        ttk.Label(out_box, text="子目录：").grid(row=0, column=1, sticky="w")
-        ttk.Entry(out_box, textvariable=self.source_subdir_var, width=10).grid(
-            row=0, column=2, sticky="w", padx=(4, 0)
-        )
-        ttk.Separator(out_box, orient="vertical").grid(
-            row=0, column=3, sticky="ns", padx=10, pady=2
+        self.chk_source_output.grid(row=0, column=1, sticky="w", padx=(0, 8))
+        ToolTip(self.chk_source_output, "勾选：导出结果写到每个资源文件夹旁的子目录；取消勾选：统一写到自定义目录")
+        ttk.Label(out_box, text="子目录：").grid(row=0, column=2, sticky="w")
+        ttk.Entry(out_box, textvariable=self.source_subdir_var, width=9).grid(
+            row=0, column=3, sticky="w", padx=(4, 10)
         )
         ttk.Label(out_box, text="自定义目录：").grid(row=0, column=4, sticky="w")
         self.out_dir_entry = ttk.Entry(out_box, textvariable=self.out_dir_var)
@@ -6410,7 +6853,6 @@ class App(tk.Tk):
         ttk.Button(out_box, text="打开", command=self.open_output_dir).grid(
             row=0, column=7
         )
-        ToolTip(out_box, "勾选「保存到源文件目录」时，导出结果写到每个资源文件夹旁的子目录；取消勾选则统一写到自定义目录")
 
         ttk.Label(
             bar, textvariable=self.output_hint_var, style="Muted.TLabel",
@@ -6614,12 +7056,18 @@ class App(tk.Tk):
         header = ttk.Frame(frame)
         header.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         ttk.Label(header, text="选帧与导出", style="Section.TLabel").pack(side="left")
+        topmost_chk = ttk.Checkbutton(
+            header, text="置顶", variable=self.topmost_var,
+            command=self._on_topmost_toggle,
+        )
+        topmost_chk.pack(side="right")
+        ToolTip(topmost_chk, "窗口始终显示在最前，方便与 Photoshop / 浏览器对照（也可在「视图」菜单切换）")
         ttk.Label(
             header, text="← / → 切帧 · 滚轮缩放", style="Faint.TLabel",
-        ).pack(side="right")
+        ).pack(side="right", padx=(0, 10))
 
         preview_box = tk.Frame(
-            frame, bg=UI_PREVIEW_BG, height=420,
+            frame, bg=UI_PREVIEW_BG, height=300,
             highlightthickness=1, highlightbackground="#2a3345",
         )
         preview_box.grid(row=1, column=0, sticky="nsew")
@@ -6630,6 +7078,11 @@ class App(tk.Tk):
             on_zoom_start=self._on_preview_zoom_start,
         )
         self.preview_view.pack(fill="both", expand=True)
+        # 预览区域变大后，按新尺寸重新准备 1:1 播放帧
+        self.preview_view.bind(
+            "<Configure>",
+            lambda _e: self._schedule_playback_recheck(700), add="+",
+        )
 
         zoom_bar = tk.Frame(preview_box, bg=UI_PREVIEW_BAR, bd=0)
         self.zoom_bar = zoom_bar
@@ -6681,8 +7134,9 @@ class App(tk.Tk):
             frame_info, textvariable=self.frame_info_var, style="Muted.TLabel",
         ).pack(side="left")
 
-        nav_box = ttk.LabelFrame(frame, text="播放与选帧", padding=(8, 4, 8, 6))
-        nav_box.grid(row=3, column=0, sticky="ew", pady=(5, 0))
+        # 播放与选帧：扁平两行（不使用带标题的分组框，把高度留给预览）
+        nav_box = ttk.Frame(frame)
+        nav_box.grid(row=3, column=0, sticky="ew", pady=(4, 0))
         nav = ttk.Frame(nav_box)
         nav.pack(fill="x")
         nav.columnconfigure(1, weight=1)
@@ -6715,7 +7169,7 @@ class App(tk.Tk):
         self.btn_fav_add.grid(row=0, column=6, padx=(4, 0))
 
         range_row = ttk.Frame(nav_box)
-        range_row.pack(fill="x", pady=(4, 0))
+        range_row.pack(fill="x", pady=(3, 0))
         ttk.Checkbutton(
             range_row, text="仅区段", variable=self.range_enabled_var,
             command=self._on_range_toggle,
@@ -6743,14 +7197,16 @@ class App(tk.Tk):
         ).pack(side="left", padx=(6, 0))
         ToolTip(self.frame_scale, "拖动滑块快速切换预览帧；左右方向键逐帧移动")
 
-        tools = ttk.LabelFrame(frame, text="预览辅助", padding=(8, 3, 8, 5))
-        tools.grid(row=4, column=0, sticky="ew", pady=(5, 0))
+        # 预览辅助：单行
+        tools = ttk.Frame(frame)
+        tools.grid(row=4, column=0, sticky="ew", pady=(4, 0))
         ttk.Button(
-            tools, text="精确预览（慢）", command=self.exact_preview,
+            tools, text="精确预览（慢）", style="Link.TButton",
+            command=self.exact_preview,
         ).pack(side="left")
         self.btn_overview = ttk.Button(
-            tools, text="帧总览", command=self.show_frame_overview,
-            state="disabled",
+            tools, text="帧总览", style="Link.TButton",
+            command=self.show_frame_overview, state="disabled",
         )
         self.btn_overview.pack(side="left", padx=(4, 0))
         ttk.Checkbutton(
@@ -6764,12 +7220,11 @@ class App(tk.Tk):
         ttk.Checkbutton(
             tools, text="保持缩放", variable=self.keep_zoom_play_var,
         ).pack(side="right")
-        ttk.Checkbutton(
-            tools, text="自动高清", variable=self.auto_hd_var,
-        ).pack(side="right", padx=(4, 0))
+        ToolTip(tools, "「保持缩放」：播放时不重置缩放，放大状态下也能按原尺寸清晰播放")
 
-        export_box = ttk.LabelFrame(frame, text="导出设置", padding=(8, 4, 8, 6))
-        export_box.grid(row=5, column=0, sticky="ew", pady=(5, 0))
+        # 导出设置：两行
+        export_box = ttk.Frame(frame)
+        export_box.grid(row=5, column=0, sticky="ew", pady=(4, 0))
         export_box.columnconfigure(4, weight=1)
         ttk.Label(export_box, text="最长边：").grid(row=0, column=0, sticky="w")
         self.size_combo = ttk.Combobox(
@@ -6788,18 +7243,34 @@ class App(tk.Tk):
         ttk.Label(
             export_box, textvariable=self.estimate_var, style="Muted.TLabel",
         ).grid(row=0, column=4, sticky="e", padx=(8, 0))
-        ttk.Label(export_box, text="裁剪：").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        ttk.Label(export_box, text="裁剪：").grid(row=1, column=0, sticky="w", pady=(3, 0))
         self.crop_combo = ttk.Combobox(
-            export_box, textvariable=self.crop_mode_var, width=16,
+            export_box, textvariable=self.crop_mode_var, width=15,
             state="readonly", values=tuple(CROP_MODE_LABELS.values()),
         )
-        self.crop_combo.grid(row=1, column=1, columnspan=2, sticky="w", pady=(4, 0))
+        self.crop_combo.grid(row=1, column=1, columnspan=2, sticky="w", pady=(3, 0))
         self.crop_combo.bind(
             "<<ComboboxSelected>>", lambda _e: self._on_crop_mode_change()
         )
         ttk.Checkbutton(
             export_box, text="导出保留滤镜（慢）", variable=self.export_filters_var,
-        ).grid(row=1, column=3, columnspan=2, sticky="w", padx=(8, 0), pady=(4, 0))
+        ).grid(row=1, column=3, sticky="w", padx=(8, 0), pady=(3, 0))
+        after_box = ttk.Frame(export_box)
+        after_box.grid(row=1, column=4, sticky="w", padx=(10, 0), pady=(3, 0))
+        ttk.Label(after_box, text="导出后：").pack(side="left")
+        export_after_combo = ttk.Combobox(
+            after_box, textvariable=self.export_after_var, width=14,
+            state="readonly", values=[label for label, _ in EXPORT_AFTER_OPTIONS],
+        )
+        export_after_combo.pack(side="left")
+        export_after_combo.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: self.cfg.set(
+                "export_after",
+                EXPORT_AFTER_VALUES.get(self.export_after_var.get(), "none"),
+            ),
+        )
+        ToolTip(export_after_combo, "导出成功后自动复制结果到剪贴板，或打开导出目录")
 
         actions = ttk.Frame(frame)
         actions.grid(row=6, column=0, sticky="ew", pady=(6, 0))
@@ -6844,13 +7315,16 @@ class App(tk.Tk):
 
     def _build_log_pane(self) -> None:
         self._log_collapsed = bool(self.cfg.get("log_collapsed", False))
-        frame = ttk.LabelFrame(self, text="运行日志", padding=(8, 2, 8, 6))
-        frame.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 4))
+        frame = ttk.Frame(self, padding=(12, 0, 12, 4))
+        frame.grid(row=2, column=0, sticky="ew")
         frame.columnconfigure(0, weight=1)
 
         head = ttk.Frame(frame)
         head.grid(row=0, column=0, sticky="ew")
         head.columnconfigure(0, weight=1)
+        ttk.Label(head, text="运行日志", style="Section.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
         ttk.Button(
             head, text="清空", style="Link.TButton", command=self.clear_log,
         ).grid(row=0, column=1, sticky="e", padx=(0, 2))
@@ -6864,12 +7338,12 @@ class App(tk.Tk):
         self.log_toggle_btn.grid(row=0, column=3, sticky="e")
 
         self.log_text = ScrolledText(
-            frame, height=4, wrap="word", state="disabled",
+            frame, height=3, wrap="word", state="disabled",
             font=("Consolas", 9), bg=UI_SURFACE, fg="#334155",
             relief="flat", bd=0, highlightthickness=1,
-            highlightbackground=UI_BORDER, padx=8, pady=5,
+            highlightbackground=UI_BORDER, padx=8, pady=4,
         )
-        self.log_text.grid(row=1, column=0, sticky="ew", pady=(2, 0))
+        self.log_text.grid(row=1, column=0, sticky="ew", pady=(1, 0))
         if self._log_collapsed:
             self.log_text.grid_remove()
 
@@ -7267,6 +7741,7 @@ class App(tk.Tk):
     def set_animation(self, anim: SpriteAnimation) -> None:
         self.pause_playback(update_preview=False)
         self._cancel_playback_build()
+        self._cancel_playback_timers()
         self._close_frame_overview()
         self._cancel_hd_preview()
         self.play_frames = []
@@ -7275,10 +7750,13 @@ class App(tk.Tk):
         self.play_fit_paths = []
         self.play_fit_anim = None
         self.play_fit_size = None
+        self.play_fit_busy_size = None
+        self.play_fit_failed_size = None
         self.play_fit_stop.set()
         self.play_ready = False
         self.play_anim_path = None
         self.play_requested = False
+        self.play_request_edge = None
         self.onion_token += 1
         self.onion_photo = None
         self.preview_view.set_onion(None)
@@ -7290,6 +7768,7 @@ class App(tk.Tk):
         self.current_anim = anim
         self.current_frame_index = 0
         self.preview_uses_playback = False
+        self.preview_shown = None
         self._update_favorite_button()
         self.preview_token += 1
         self.preview_exact_seq = -1
@@ -7502,6 +7981,54 @@ class App(tk.Tk):
                 pass
         self._preview_after = self.after(delay, self._request_preview)
 
+    def _preview_crop(self) -> tuple[int, int, int, int] | None:
+        """当前动画的预览裁剪框（画布坐标）；缓存未就绪时返回 None。"""
+        anim = self.current_anim
+        if anim is None or not anim.frames:
+            return None
+        crop_key = (str(anim.path), len(anim.frames))
+        try:
+            crop = playback_crop_for(anim, Path(self.cfg.get("cache_dir")))
+        except Exception:
+            crop = None
+        if crop is not None and crop[2] > 0 and crop[3] > 0:
+            self._crop_cache = (crop_key, crop)
+            return crop
+        cached = getattr(self, "_crop_cache", None)
+        if cached is not None and cached[0] == crop_key:
+            return cached[1]
+        return None
+
+    def _preview_native(self) -> tuple[int, int] | None:
+        crop = self._preview_crop()
+        if crop is not None and crop[2] > 0 and crop[3] > 0:
+            return (int(crop[2]), int(crop[3]))
+        return None
+
+    def _preview_desired_target(self) -> tuple[int, int] | None:
+        """按当前缩放/适应规则，把「当前帧」显示到屏幕上的目标像素尺寸。
+
+        基准优先使用当前动画的裁剪画布（与播放帧同一坐标系）；裁剪元数据
+        尚未生成时退回现有位图的基准。"""
+        pv = self.preview_view
+        if pv.photo is None:
+            return None
+        basis = self._preview_native()
+        if basis is None and pv.native_w > 0 and pv.native_h > 0:
+            basis = (pv.native_w, pv.native_h)
+        if basis is None:
+            return None
+        avail_w, avail_h = self._viewport_raw()
+        fit = min(1.0, avail_w / max(1, basis[0]), avail_h / max(1, basis[1]))
+        try:
+            zoom = float(pv.zoom)
+        except Exception:
+            zoom = 1.0
+        return (
+            max(1, int(round(basis[0] * fit * zoom))),
+            max(1, int(round(basis[1] * fit * zoom))),
+        )
+
     def _request_preview(self) -> None:
         self._preview_after = None
         if self.current_anim is None or not self.current_anim.frames:
@@ -7514,7 +8041,7 @@ class App(tk.Tk):
                     fast_src = self.play_frames[self.current_frame_index]
             except Exception:
                 fast_src = None
-        if fast_src is not None and self._show_fast_frame(fast_src):
+        if fast_src is not None and self._show_fast_frame():
             self.status_var.set("就绪（播放缓存）")
             return
         if self.onion_var.get():
@@ -7522,14 +8049,46 @@ class App(tk.Tk):
             self.onion_photo = None
             self.preview_view.set_onion(None)
         token = f"{self.preview_token}:fast"
-        self.preview_manager.request(svg, token, 460, use_filters=False)
+        crop = self._preview_crop()
+        self.preview_manager.request(
+            svg, token, self._preview_target_px(460, svg=svg, crop=crop),
+            use_filters=False, crop=crop,
+        )
         self.status_var.set("预览渲染中…")
 
-    def _show_fast_frame(self, photo) -> bool:
+    def _preview_target_px(self, fallback: int = 460, svg: Path | None = None,
+                           crop: tuple[int, int, int, int] | None = None) -> int:
+        """快速预览按当前显示尺寸渲染，送达后 1:1 显示就是清晰的。"""
+        pv = self.preview_view
+        native_w, native_h = 0, 0
+        if crop is not None and crop[2] > 0 and crop[3] > 0:
+            native_w, native_h = int(crop[2]), int(crop[3])
+        elif pv.photo is not None and pv.native_w > 0 and pv.native_h > 0:
+            native_w, native_h = pv.native_w, pv.native_h
+        elif self.current_native[0] > 0 and self.current_native[1] > 0:
+            native_w, native_h = self.current_native
+        elif svg is not None:
+            # 动画刚选中、还没有任何位图时先按画布宽高比估算适应视口的目标尺寸，
+            # 避免按固定 460px 渲染后在暗处被放大或裁切。
+            try:
+                native_w, native_h = self.tool._svg_canvas_size(Path(svg))
+            except Exception:
+                native_w = native_h = 0
+        if native_w > 0 and native_h > 0:
+            avail_w, avail_h = self._viewport_raw()
+            try:
+                zoom = float(pv.zoom)
+            except Exception:
+                zoom = 1.0
+            fit = min(1.0, avail_w / native_w, avail_h / native_h)
+            edge = int(round(max(native_w, native_h) * fit * zoom))
+            if edge > 0:
+                return max(64, min(1280, edge))
+        return fallback
+
+    def _show_fast_frame(self) -> bool:
         try:
-            self.preview_photo = photo
-            self.preview_uses_playback = True
-            self.preview_view.set_photo(photo, fast=True)
+            self._show_play_frame(self.current_frame_index)
             self._update_frame_info()
             self._update_estimate()
             return True
@@ -7547,7 +8106,9 @@ class App(tk.Tk):
         self.hd_key = None
 
     def _schedule_hd_preview(self) -> None:
-        if self.playing or not self.auto_hd_var.get():
+        # 预览位图始终 1:1 显示：只要不在播放，缩放、适应、切帧、松手后
+        # 都按当前显示尺寸重新渲染一张清晰位图替换进来（Tk 自身不做缩放）。
+        if self.playing:
             return
         if self.hd_after is not None:
             try:
@@ -7563,24 +8124,33 @@ class App(tk.Tk):
                 or not hasattr(self, "hd_manager")):
             return
         pv = self.preview_view
-        if pv.photo is None or pv._display_photo is None:
+        if pv.photo is None:
             return
-        target_w, target_h = pv.display_target_size()
-        target_max = max(target_w, target_h)
-        crop = None
-        if self.preview_uses_playback:
-            crop = playback_crop_for(
-                self.current_anim, Path(self.cfg.get("cache_dir"))
-            )
-            if crop is None:
-                return
+        target = self._preview_desired_target()
+        if target is None:
+            return
+        target_w, target_h = target
+        target_max = max(1, target_w, target_h)
+        crop = self._preview_crop()
+        basis = self._preview_native()
+        if basis is None:
+            basis = (pv.native_w, pv.native_h)
         exact = self.preview_exact_seq == self.preview_token
         hd_px = min(target_max, 1280 if exact else 3200)
         key = (
             str(self.current_anim.path), self.current_frame_index,
             hd_px, crop, exact,
         )
-        if key == self.hd_key:
+        # 当前位图已经是当前帧、目标显示尺寸（如 Lanczos 适配帧，或刚渲染好的
+        # 高清位图），不需要再重渲染一次。
+        shown = self.preview_shown
+        if (shown is not None and shown[0] == key[0]
+                and shown[1] == self.current_frame_index
+                and shown[2] == exact
+                and basis[0] > 0 and basis[1] > 0
+                and (pv.native_w, pv.native_h) == basis
+                and abs(pv.photo.width() - target_w) <= 1
+                and abs(pv.photo.height() - target_h) <= 1):
             return
         self.hd_key = key
         self.hd_seq += 1
@@ -7603,10 +8173,18 @@ class App(tk.Tk):
         self.preview_view.set_onion(None)
         svg = self.current_anim.frames[self.current_frame_index]
         token = f"{self.preview_token}:exact"
-        self.exact_manager.request(svg, token, 460, use_filters=True)
+        exact_px = 460
+        target = self._preview_desired_target()
+        if target is not None:
+            exact_px = max(64, min(1280, max(target)))
+        crop = self._preview_crop()
+        self.exact_manager.request(
+            svg, token, exact_px, use_filters=True, crop=crop
+        )
         self.status_var.set("精确预览渲染中（较慢）…")
 
-    def _on_preview_ready(self, token: str, path: str, native: tuple[int, int], error: str) -> None:
+    def _on_preview_ready(self, token: str, path: str, native: tuple[int, int], error: str,
+                          content_native: tuple[int, int] | None = None) -> None:
         if token.startswith("hd:"):
             try:
                 hd_seq = int(token.split(":", 1)[1])
@@ -7623,10 +8201,21 @@ class App(tk.Tk):
             except Exception as exc:
                 self.log(f"高清预览加载失败：{exc}")
                 return
+            key = self.hd_key
             self.preview_photo = image
+            use_native = (native if native and native[0] > 0 and native[1] > 0
+                          else None)
             self.preview_view.set_photo_keep_view(
-                image, source_path=Path(path)
+                image, source_path=Path(path), native=use_native
             )
+            if key is not None:
+                self.preview_shown = (key[0], key[1], bool(key[4]))
+            content = (content_native if content_native and max(content_native) > 0
+                       else native)
+            if content and max(content) > 0:
+                self.current_native = content
+                self._update_estimate()
+            self._update_onion()
             self.status_var.set("高清预览完成")
             return
         try:
@@ -7641,8 +8230,10 @@ class App(tk.Tk):
         if (kind == "fast" and self.play_ready
                 and self.current_anim is not None
                 and self.play_anim_path == self.current_anim.path):
-            if native and max(native) > 0:
-                self.current_native = native
+            content = (content_native if content_native and max(content_native) > 0
+                       else native)
+            if content and max(content) > 0:
+                self.current_native = content
                 self._update_estimate()
             return
         if error or not path:
@@ -7663,11 +8254,28 @@ class App(tk.Tk):
             return
         self.preview_photo = image
         self.preview_uses_playback = False
-        self.preview_view.set_photo(
-            image, source_path=Path(path), fast=False
-        )
+        if self.current_anim is not None:
+            self.preview_shown = (
+                str(self.current_anim.path), self.current_frame_index,
+                kind == "exact",
+            )
+        pv = self.preview_view
+        use_native = (native if native and native[0] > 0 and native[1] > 0
+                      else None)
+        if pv.photo is not None and pv.native_w > 0 and pv.native_h > 0:
+            # 同一动画内更新位图：保持显示基准与缩放/平移，位图本身已是目标尺寸
+            pv.set_photo_keep_view(image, source_path=Path(path), native=use_native)
+        else:
+            # 新动画的第一张位图：用裁剪画布（无裁剪元数据时用内容）尺寸作为显示基准
+            pv.set_photo(
+                image, source_path=Path(path), fast=False,
+                native=use_native,
+            )
         self._schedule_hd_preview()
-        self.current_native = native
+        content = (content_native if content_native and max(content_native) > 0
+                   else native)
+        if content and max(content) > 0:
+            self.current_native = content
         if kind == "exact":
             self.preview_exact_seq = seq
             self._update_frame_info()
@@ -7739,10 +8347,117 @@ class App(tk.Tk):
     def _cancel_playback_build(self) -> None:
         self.playback_stop.set()
 
+    def _cancel_playback_timers(self) -> None:
+        for attr in ("_play_fit_after", "_play_recheck_after"):
+            timer = getattr(self, attr, None)
+            if timer is not None:
+                try:
+                    self.after_cancel(timer)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
+    def _viewport_raw(self) -> tuple[int, int]:
+        try:
+            return (
+                max(40, self.preview_view.winfo_width() - 8),
+                max(40, self.preview_view.winfo_height() - 8),
+            )
+        except Exception:
+            return 640, 360
+
+    def _playback_viewport(self) -> tuple[int, int]:
+        """播放帧的目标显示区域；窗口尚未布局时用保守值。"""
+        width, height = self._viewport_raw()
+        if width < 120 or height < 80:
+            return 640, 360
+        return width, height
+
+    def _playback_zoom(self) -> float:
+        if not self.keep_zoom_play_var.get():
+            return 1.0
+        try:
+            return max(1.0, min(6.0, float(self.preview_view.zoom)))
+        except Exception:
+            return 1.0
+
+    def _play_display_size(self, width: int, height: int) -> tuple[int, int]:
+        """当前视口下播放帧的实际显示尺寸（与 PreviewView 的缩放规则一致）。"""
+        avail_w, avail_h = self._viewport_raw()
+        crop = self._preview_crop()
+        if crop is not None and crop[2] > 0 and crop[3] > 0:
+            width, height = int(crop[2]), int(crop[3])
+        fit = min(1.0, avail_w / max(1, width), avail_h / max(1, height))
+        try:
+            zoom = float(self.preview_view.zoom)
+        except Exception:
+            zoom = 1.0
+        scale = fit * zoom
+        return (
+            max(1, int(round(width * scale))),
+            max(1, int(round(height * scale))),
+        )
+
+    def _playback_needed_edge(self) -> float:
+        """按当前视口与缩放，播放帧需要的长边（未做内存上限约束）。"""
+        if not self.play_frames:
+            return 0.0
+        base = self.play_frames[0]
+        avail_w, avail_h = self._playback_viewport()
+        crop = self._preview_crop()
+        if crop is not None and crop[2] > 0 and crop[3] > 0:
+            nw, nh = int(crop[2]), int(crop[3])
+        else:
+            nw, nh = base.width(), base.height()
+        fit = min(1.0, avail_w / max(1, nw), avail_h / max(1, nh))
+        return max(nw, nh) * fit * self._playback_zoom()
+
+    def _playback_needs_rebuild(self) -> bool:
+        if (self.current_anim is None or not self.play_frames
+                or self.play_anim_path != self.current_anim.path):
+            return False
+        if self.playback_worker is not None and self.playback_worker.is_alive():
+            return False
+        needed = self._playback_needed_edge()
+        base = self.play_frames[0]
+        built = max(base.width(), base.height())
+        reference = max(built, float(self.play_request_edge or 0))
+        return needed > reference * 1.08
+
+    def _schedule_playback_recheck(self, delay: int = 600) -> None:
+        if self._play_recheck_after is not None:
+            try:
+                self.after_cancel(self._play_recheck_after)
+            except Exception:
+                pass
+        try:
+            self._play_recheck_after = self.after(delay, self._maybe_rebuild_playback)
+        except tk.TclError:
+            self._play_recheck_after = None
+
+    def _maybe_rebuild_playback(self) -> None:
+        self._play_recheck_after = None
+        if (self.busy or self.current_anim is None
+                or self.play_anim_path != self.current_anim.path
+                or (self.playback_worker is not None and self.playback_worker.is_alive())):
+            return
+        if not self._playback_needs_rebuild():
+            # 不需要重渲染，但显示尺寸可能与帧尺寸不同：提前备好适配帧
+            self._schedule_play_fit()
+            return
+        self.log(
+            "预览区域变大，按当前尺寸重新准备播放帧"
+            f"（约 {int(self._playback_needed_edge())}px）…"
+        )
+        self._start_playback_build(self.current_anim)
+
     def _start_playback_build(self, anim: SpriteAnimation) -> None:
+        self._cancel_playback_build()
         self.playback_stop = threading.Event()
+        viewport = self._playback_viewport()
         self.playback_worker = PlaybackWorker(
-            self, self.tool, anim, Path(self.cfg.get("cache_dir")), self.playback_stop
+            self, self.tool, anim, Path(self.cfg.get("cache_dir")),
+            self.playback_stop, viewport=viewport, zoom=self._playback_zoom(),
         )
         self.playback_worker.start()
         self.status_var.set("准备动画帧…")
@@ -7753,7 +8468,8 @@ class App(tk.Tk):
         if self.current_anim is not None and anim.path == self.current_anim.path:
             self.status_var.set(f"准备动画帧… {done}/{total}")
 
-    def _on_playback_ready(self, anim: SpriteAnimation, paths: list[str]) -> None:
+    def _on_playback_ready(self, anim: SpriteAnimation, paths: list[str],
+                           requested_edge: float | None = None) -> None:
         if self.current_anim is None or anim.path != self.current_anim.path:
             return
         self.status_var.set("加载播放帧…")
@@ -7764,6 +8480,9 @@ class App(tk.Tk):
         try:
             frames = [tk.PhotoImage(file=path) for path in paths]
         except Exception as exc:
+            if self.playback_worker is not None and self.playback_worker.is_alive():
+                # 目录正在被新一次渲染换入，等它的 playback_ready 即可
+                return
             self.log(f"播放帧加载失败：{exc}")
             self.status_var.set("动画帧加载失败")
             return
@@ -7773,36 +8492,89 @@ class App(tk.Tk):
         self.play_fit_paths = []
         self.play_fit_anim = None
         self.play_fit_size = None
+        self.play_fit_busy_size = None
+        self.play_fit_failed_size = None
         self.play_fit_stop.set()
-        if frames and len(frames) <= 300:
-            iw, ih = frames[0].width(), frames[0].height()
-            avail_w = max(40, self.preview_view.winfo_width() - 8)
-            avail_h = max(40, self.preview_view.winfo_height() - 8)
-            fit = min(1.0, avail_w / max(1, iw), avail_h / max(1, ih))
-            if fit < 0.98:
-                tw = max(1, int(round(iw * fit)))
-                th = max(1, int(round(ih * fit)))
-                self.play_fit_stop = threading.Event()
-                PlaybackFitWorker(
-                    self, self.tool, anim, [Path(p) for p in paths],
-                    tw, th, Path(self.cfg.get("cache_dir")),
-                    self.play_fit_stop,
-                ).start()
+        self.play_request_edge = requested_edge
         self.play_ready = True
         self.play_anim_path = anim.path
-        self.btn_play.configure(state="normal", text="▶ 播放")
+        self.btn_play.configure(
+            state="normal", text="⏸ 暂停" if self.playing else "▶ 播放",
+        )
         self.btn_overview.configure(state="normal")
         fps = 24.0
         if self.current_job is not None:
             fps = self.current_job.frame_rate or 24.0
         self.play_interval = max(16, int(1000 / max(1.0, round(fps))) - 3)
-        self.status_var.set(f"动画已就绪 · {fps:.0f} fps · {len(frames)} 帧")
+        if not self.playing:
+            self.status_var.set(
+                f"动画已就绪 · {fps:.0f} fps · {len(frames)} 帧 · "
+                f"{frames[0].width()}×{frames[0].height()}"
+            )
+        self._schedule_play_fit(60)
+        self._schedule_playback_recheck(450)
         if self.preview_exact_seq != self.preview_token:
             self._show_play_frame(self.current_frame_index)
             self._update_frame_info()
             self._update_onion()
         if self.play_requested:
             self.start_playback()
+
+    def _schedule_play_fit(self, delay: int = 120) -> None:
+        if self._play_fit_after is not None:
+            try:
+                self.after_cancel(self._play_fit_after)
+            except Exception:
+                pass
+        try:
+            self._play_fit_after = self.after(delay, self._start_play_fit)
+        except tk.TclError:
+            self._play_fit_after = None
+
+    def _play_fit_pending(self) -> bool:
+        """播放前是否要先准备适配帧（显示尺寸与帧尺寸不同，且没有现成的适配帧）。"""
+        anim = self.current_anim
+        if anim is None or not self.play_frames or self.play_anim_path != anim.path:
+            return False
+        if len(self.play_frames) > PLAYBACK_FIT_MAX_FRAMES:
+            return False
+        base = self.play_frames[0]
+        target = self._play_display_size(base.width(), base.height())
+        if abs(target[0] - base.width()) <= 1 and abs(target[1] - base.height()) <= 1:
+            return False
+        if (self.play_fit_anim == anim.path and self.play_fit_size == target
+                and len(self.play_fit_frames) == len(self.play_frames)):
+            return False
+        if self.play_fit_failed_size == target:
+            return False
+        return True
+
+    def _start_play_fit(self) -> None:
+        """显示尺寸与帧尺寸不一致时，用 Lanczos 重采样出刚好匹配的播放帧。"""
+        self._play_fit_after = None
+        anim = self.current_anim
+        if (anim is None or not self.play_frames
+                or self.play_anim_path != anim.path):
+            return
+        if not self._play_fit_pending():
+            return
+        if self.playback_worker is not None and self.playback_worker.is_alive():
+            self._schedule_play_fit(250)  # 渲染线程刚发出 ready 还没退出，稍后再试
+            return
+        base = self.play_frames[0]
+        target = self._play_display_size(base.width(), base.height())
+        if self.play_fit_busy_size == target:
+            return  # 已经在生成
+        self.play_fit_stop.set()
+        self.play_fit_stop = threading.Event()
+        self.play_fit_busy_size = target
+        if self.play_requested and not self.playing:
+            self.status_var.set("正在准备平滑播放帧…")
+        PlaybackFitWorker(
+            self, self.tool, anim, [Path(p) for p in self.play_paths],
+            target[0], target[1], Path(self.cfg.get("cache_dir")),
+            self.play_fit_stop,
+        ).start()
 
     def _on_playback_error(self, anim: SpriteAnimation, message: str) -> None:
         if self.current_anim is None or anim.path != self.current_anim.path:
@@ -7823,20 +8595,16 @@ class App(tk.Tk):
     def _show_play_frame(self, index: int) -> None:
         if not self.play_frames or index < 0 or index >= len(self.play_frames):
             return
+        base = self.play_frames[0]
+        base_native = (base.width(), base.height())
+        crop = self._preview_crop()
+        if crop is not None and crop[2] > 0 and crop[3] > 0:
+            basis = (int(crop[2]), int(crop[3]))
+        else:
+            basis = base_native
         use_fit = False
-        if self.playing and self.play_frames and self.play_fit_frames:
-            base = self.play_frames[0]
-            avail_w = max(40, self.preview_view.winfo_width() - 8)
-            avail_h = max(40, self.preview_view.winfo_height() - 8)
-            fit = min(
-                1.0,
-                avail_w / max(1, base.width()),
-                avail_h / max(1, base.height()),
-            )
-            target = (
-                max(1, int(round(base.width() * fit))),
-                max(1, int(round(base.height() * fit))),
-            )
+        if self.play_fit_frames and self.current_anim is not None:
+            target = self._play_display_size(base_native[0], base_native[1])
             use_fit = (
                 self.play_fit_anim == self.current_anim.path
                 and self.play_fit_size == target
@@ -7854,21 +8622,35 @@ class App(tk.Tk):
                 Path(self.play_paths[index])
                 if index < len(self.play_paths) else None
             )
-        self.preview_photo = image
         self.preview_uses_playback = True
         if self.playing:
+            self.preview_photo = image
+            self.preview_shown = None
             self.preview_view.set_photo_fast(image, source_path=source)
-        else:
-            self.preview_view.set_photo(
-                image, source_path=source, fast=False
+            return
+        pv = self.preview_view
+        shown = pv.photo
+        if shown is None or use_fit:
+            # 没有位图，或已有适配帧：用播放基帧尺寸作显示基准，保持位图 1:1 显示。
+            # 无适配帧且已有同尺寸位图时保持旧帧，等高清位图到了再整帧替换，避免缩放跳动。
+            self.preview_photo = image
+            self.preview_shown = None
+            self.preview_view.set_photo_keep_view(
+                image, source_path=source, native=basis
             )
-            self._schedule_hd_preview()
+        # 非播放态：高清调度会按当前显示尺寸重新渲染矢量位图（比 Lanczos 适配帧更清晰）
+        self._schedule_hd_preview()
 
     def toggle_play(self) -> None:
         if self.current_anim is None:
             return
         if self.playing:
             self.pause_playback()
+            return
+        if self.play_requested:
+            # 再按一次取消「就绪后自动播放」
+            self.play_requested = False
+            self.status_var.set("已取消自动播放")
             return
         if not self.play_ready or self.play_anim_path != self.current_anim.path:
             self.play_requested = True
@@ -7878,6 +8660,21 @@ class App(tk.Tk):
 
     def start_playback(self) -> None:
         if not self.play_frames:
+            return
+        if self.current_anim is None:
+            return
+        if self._playback_needs_rebuild():
+            # 视口变大或勾选了「保持缩放」放大播放：先按新尺寸重渲染，再自动开始
+            self.play_requested = True
+            self.status_var.set("正在按当前窗口大小重新准备高清播放帧…")
+            self._start_playback_build(self.current_anim)
+            return
+        if self._play_fit_pending():
+            # 显示尺寸和帧尺寸不一致：先等 Lanczos 适配帧就绪，避免播放时最近邻缩放
+            self.play_requested = True
+            self.btn_play.configure(text="▶ 播放")
+            self.status_var.set("正在准备平滑播放帧…")
+            self._schedule_play_fit(0)
             return
         self._cancel_hd_preview()
         if (not self.keep_zoom_play_var.get()
@@ -7913,6 +8710,28 @@ class App(tk.Tk):
     def _play_tick(self) -> None:
         self._play_after = None
         if not self.playing or not self.play_frames:
+            return
+        if self._playback_needs_rebuild():
+            # 播放中视口变大 / 放大：暂停并按新尺寸重渲染，就绪后自动续播
+            self.playing = False
+            self.play_requested = True
+            try:
+                self.btn_play.configure(text="▶ 播放")
+            except Exception:
+                pass
+            self.status_var.set("正在按当前窗口大小重新准备高清播放帧…")
+            self._start_playback_build(self.current_anim)
+            return
+        if self._play_fit_pending():
+            # 播放中视口变小等：暂停并等待新的适配帧，就绪后自动续播
+            self.playing = False
+            self.play_requested = True
+            try:
+                self.btn_play.configure(text="▶ 播放")
+            except Exception:
+                pass
+            self.status_var.set("正在准备平滑播放帧…")
+            self._schedule_play_fit(0)
             return
         tick_started = time.time()
         if self.range_enabled_var.get():
@@ -7969,6 +8788,7 @@ class App(tk.Tk):
     def _reset_playback(self) -> None:
         self.pause_playback(update_preview=False)
         self._cancel_playback_build()
+        self._cancel_playback_timers()
         self._close_frame_overview()
         self._cancel_hd_preview()
         self.play_frames = []
@@ -7977,10 +8797,13 @@ class App(tk.Tk):
         self.play_fit_paths = []
         self.play_fit_anim = None
         self.play_fit_size = None
+        self.play_fit_busy_size = None
+        self.play_fit_failed_size = None
         self.play_fit_stop.set()
         self.play_ready = False
         self.play_anim_path = None
         self.play_requested = False
+        self.play_request_edge = None
         self.onion_token += 1
         self.onion_photo = None
         self.preview_view.set_onion(None)
@@ -8559,26 +9382,33 @@ class App(tk.Tk):
             self.preview_view.set_onion(None)
             return
         self.status_var.set("洋葱皮生成中…")
+        target = None
+        main = self.preview_view.photo
+        if main is not None and main.width() > 0 and main.height() > 0:
+            target = (main.width(), main.height())
         self.onion_after = self.after(
-            80, lambda: self._start_onion_build(src, token)
+            80, lambda: self._start_onion_build(src, token, target)
         )
 
-    def _start_onion_build(self, src: Path, token: int) -> None:
+    def _start_onion_build(self, src: Path, token: int,
+                           target: tuple[int, int] | None = None) -> None:
         self.onion_after = None
         threading.Thread(
-            target=self._build_onion, args=(src, token), daemon=True
+            target=self._build_onion, args=(src, token, target), daemon=True
         ).start()
 
-    def _build_onion(self, src: Path, token: int) -> None:
+    def _build_onion(self, src: Path, token: int,
+                     target: tuple[int, int] | None = None) -> None:
         try:
             stat = src.stat()
+            size_key = f"{target[0]}x{target[1]}" if target else "auto"
             key = hashlib.md5(
-                f"v1|{src}|{stat.st_mtime_ns}|{stat.st_size}|0.35".encode("utf-8")
+                f"v2|{src}|{stat.st_mtime_ns}|{stat.st_size}|0.35|{size_key}".encode("utf-8")
             ).hexdigest()[:12]
             out_dir = Path(self.cfg.get("cache_dir")) / "preview" / "onion"
             out = out_dir / f"{key}.png"
             if not out.is_file() or out.stat().st_size == 0:
-                ok, msg = self.tool.make_onion_png(src, out, 0.35)
+                ok, msg = self.tool.make_onion_png(src, out, 0.35, size=target)
                 if not ok:
                     self.post(("onion", token, "", msg))
                     return
@@ -8775,7 +9605,7 @@ class App(tk.Tk):
             return
         out_dir.mkdir(parents=True, exist_ok=True)
         self.log(f"输出目录：{out_dir}")
-        out_name = f"{anim.file_label}_{anim.sprite_id}_f{int(frame_no):03d}_{target}px.png"
+        out_name = self._export_filename(anim, frame_no, target)
         out_path = out_dir / out_name
         if out_path.exists() and not messagebox.askyesno(
             APP_TITLE, f"{out_name} 已存在，覆盖吗？"
@@ -8826,7 +9656,7 @@ class App(tk.Tk):
         for index in range(start, end + 1):
             frame = anim.frames[index]
             frame_no = frame.stem if frame.stem.isdigit() else str(index + 1)
-            name = f"{anim.file_label}_{anim.sprite_id}_f{int(frame_no):03d}_{target}px.png"
+            name = self._export_filename(anim, frame_no, target)
             tasks.append((frame, out_dir / name))
         if any(p.exists() for _, p in tasks):
             if not messagebox.askyesno(APP_TITLE, "有同名文件已存在，继续会覆盖。继续吗？"):
@@ -8914,10 +9744,7 @@ class App(tk.Tk):
                 for index in indices:
                     frame = anim.frames[index]
                     frame_no = frame.stem if frame.stem.isdigit() else str(index + 1)
-                    name = (
-                        f"{anim.file_label}_{anim.sprite_id}_"
-                        f"f{int(frame_no):03d}_{target}px.png"
-                    )
+                    name = self._export_filename(anim, frame_no, target)
                     out_path = out_dir / name
                     tasks.append((frame, out_path))
                     crops.append(crop)
@@ -9010,7 +9837,7 @@ class App(tk.Tk):
             index = max(0, min(len(anim.frames) - 1, index))
             frame = anim.frames[index]
             frame_no = frame.stem if frame.stem.isdigit() else str(index + 1)
-            name = f"{anim.file_label}_{anim.sprite_id}_f{int(frame_no):03d}_{target}px.png"
+            name = self._export_filename(anim, frame_no, target)
             crop = self._uniform_crop(anim)
             if self._crop_mode() == "uniform" and crop is None:
                 return
@@ -9060,6 +9887,7 @@ class App(tk.Tk):
             self.open_settings()
             return
         self.pending_manifests = manifests
+        self._last_export_outputs = [out for _, out in tasks]
         self.stop_event = threading.Event()
         self.set_busy(True)
         self.export_progress.configure(maximum=max(1, len(tasks)), value=0)
@@ -9522,6 +10350,211 @@ class App(tk.Tk):
         )
         self.worker.start()
 
+    # -- 下载后自动解析 / 快速封面 ------------------------------------
+
+    def _select_queue_job(self, job: SwfJob) -> None:
+        key = str(job.path)
+        try:
+            if key in self.queue_tree.get_children():
+                self.queue_tree.selection_set(key)
+                self.queue_tree.focus(key)
+                self.queue_tree.see(key)
+        except Exception:
+            pass
+
+    def _after_download_added(self, jobs: list[SwfJob], auto_extract: bool,
+                              pipeline: bool) -> None:
+        if not jobs:
+            return
+        if pipeline:
+            self.start_cover_pipeline(jobs)
+            return
+        first = jobs[0]
+        self._select_queue_job(first)
+        if auto_extract:
+            need = [j for j in jobs if not (j.animations or j.is_cached())]
+            if need:
+                self._auto_locate_after_extract = first
+                if self.busy:
+                    self._pending_auto_extract = list(jobs)
+                    self.log(f"当前有任务在运行，稍后自动解析 {len(need)} 个下载文件…")
+                else:
+                    self.log(f"下载完成，自动解析 {len(need)} 个文件…")
+                    self._start_extract(need, reuse=True, load_after=None)
+                return
+        if not self.busy and (first.animations or first.is_cached()):
+            if self.current_job is not first:
+                self.load_job(first)
+
+    def _run_pending_auto_extract(self) -> None:
+        pending = self._pending_auto_extract
+        self._pending_auto_extract = None
+        if not pending or self.busy:
+            return
+        need = [j for j in pending if not (j.animations or j.is_cached())]
+        if not need:
+            return
+        self._auto_locate_after_extract = pending[0]
+        self.log(f"继续自动解析 {len(need)} 个下载文件…")
+        self._start_extract(need, reuse=True, load_after=None)
+
+    @staticmethod
+    def _pick_idle_animation(anims: list[SpriteAnimation]) -> SpriteAnimation:
+        ordered = sorted(anims, key=SpriteAnimation.sort_key)
+        for anim in ordered:
+            if anim.cn_name == "待机":
+                return anim
+        return ordered[0]
+
+    def start_cover_pipeline(self, jobs: list[SwfJob]) -> None:
+        """快速封面：下载完成后自动解析 → 导出每个文件的「待机」首帧。"""
+        jobs = [j for j in jobs if j is not None]
+        if not jobs:
+            self.log("快速封面：没有下载到可处理的文件")
+            return
+        self._cover_pipeline = {
+            "jobs": jobs, "stage": "downloaded", "outputs": [],
+        }
+        self.status_var.set(f"快速封面：开始处理 {len(jobs)} 个文件…")
+        self.log(f"快速封面：开始处理 {len(jobs)} 个文件（自动解析 → 导出待机首帧）")
+        self._advance_cover_pipeline()
+
+    def _advance_cover_pipeline(self) -> None:
+        pipe = self._cover_pipeline
+        if pipe is None or self.busy:
+            return
+        if pipe["stage"] == "downloaded":
+            need = [
+                j for j in pipe["jobs"]
+                if j.path.is_file() and not (j.animations or j.is_cached())
+            ]
+            if need:
+                pipe["stage"] = "extracting"
+                self.status_var.set(f"快速封面：正在解析 {len(need)} 个文件…")
+                self._start_extract(need, reuse=True, load_after=None)
+                return
+            pipe["stage"] = "extracted"
+        if pipe["stage"] == "extracted":
+            self._cover_pipeline_export()
+
+    def _cover_pipeline_export(self) -> None:
+        pipe = self._cover_pipeline
+        if pipe is None:
+            return
+        try:
+            target = self._parse_target(silent=True) or int(
+                self.cfg.get("target_size", 4096)
+            )
+        except Exception:
+            target = 4096
+        tasks: list[tuple[Path, Path]] = []
+        crops: list[tuple[int, int, int, int] | None] = []
+        skipped: list[str] = []
+        for job in pipe["jobs"]:
+            if not job.animations and job.is_cached():
+                job.scan()
+            if not job.animations:
+                skipped.append(job.path.name)
+                continue
+            anim = self._pick_idle_animation(job.animations)
+            if not anim.frames:
+                skipped.append(job.path.name)
+                continue
+            crop = self._uniform_crop(anim)
+            if self._crop_mode() == "uniform" and crop is None:
+                self._finish_cover_pipeline(canceled=True)
+                return
+            out_dir = self._export_target_dir(job)
+            name = f"{self._pet_folder_name(job)}_封面_{target}px.png"
+            tasks.append((anim.frames[0], out_dir / name))
+            crops.append(crop)
+        if skipped:
+            self.log(
+                f"快速封面：{len(skipped)} 个文件没有可导出的动画："
+                + "、".join(skipped[:5])
+            )
+        if not tasks:
+            self._finish_cover_pipeline(failed=len(skipped))
+            return
+        pipe["stage"] = "exporting"
+        pipe["outputs"] = [out for _, out in tasks]
+        self.status_var.set(f"快速封面：正在导出 {len(tasks)} 张封面…")
+        self._start_export(
+            tasks, target,
+            crops=crops if self._crop_mode() == "uniform" else None,
+        )
+
+    def _finish_cover_pipeline(self, canceled: bool = False,
+                               failed: int = 0) -> None:
+        pipe = self._cover_pipeline
+        self._cover_pipeline = None
+        if pipe is None:
+            return
+        outputs = [p for p in pipe.get("outputs", []) if p.is_file()]
+        jobs = pipe.get("jobs") or []
+        if jobs:
+            first = jobs[0]
+            self._select_queue_job(first)
+            if (not self.busy and (first.animations or first.is_cached())
+                    and self.current_job is not first):
+                self.load_job(first)
+        if canceled:
+            text = "快速封面已停止"
+        else:
+            text = f"快速封面完成：导出 {len(outputs)} 张封面"
+            if failed:
+                text += f"，{failed} 个文件没有可导出的动画"
+        self.status_var.set(text)
+        self.log(text + (f" → {outputs[0].parent}" if outputs else ""))
+
+        def _restatus(current=text) -> None:
+            try:
+                if (not self.busy and self._cover_pipeline is None
+                        and self.winfo_exists()):
+                    self.status_var.set(current)
+            except Exception:
+                pass
+
+        self.after(900, _restatus)
+        if not canceled and outputs:
+            self._apply_export_after(outputs, allow_copy=False)
+
+    # -- 导出文件名 / 导出后动作 ----------------------------------------
+
+    def _export_filename(self, anim: SpriteAnimation, frame_no, target: int,
+                         suffix: str = "") -> str:
+        """按「设置 → 文件名模板」生成导出文件名；模板为空或有误时用默认规则。"""
+        frame_no = int(frame_no)
+        name = ""
+        template = str(self.cfg.get("export_name_template") or "").strip()
+        if template:
+            base = template[:-4] if template.lower().endswith(".png") else template
+            try:
+                name = safe_name(base.format(
+                    name=anim.display_name, sprite=anim.sprite_id, frame=frame_no,
+                    size=target, file=anim.file_label,
+                ), 120)
+            except Exception:
+                name = ""
+        if not name:
+            name = f"{anim.file_label}_{anim.sprite_id}_f{frame_no:03d}_{target}px"
+        return f"{name}{suffix}.png"
+
+    def _apply_export_after(self, outputs: list[Path] | None = None,
+                            allow_copy: bool = True) -> None:
+        mode = EXPORT_AFTER_VALUES.get(self.export_after_var.get(), "none")
+        if mode == "none":
+            return
+        done = [p for p in (outputs or self._last_export_outputs) if p.is_file()]
+        if not done:
+            return
+        last = done[-1]
+        if mode in ("copy", "both") and allow_copy:
+            self._copy_png_to_clipboard(last)
+            self.status_var.set(f"已导出并复制到剪贴板：{last.name}")
+        if mode in ("open", "both"):
+            self._open_path(last.parent)
+
     # -- 忙碌状态 -----------------------------------------------------
 
     def set_busy(self, busy: bool) -> None:
@@ -9549,6 +10582,8 @@ class App(tk.Tk):
         if not busy:
             self._update_favorite_button()
             self.refresh_queue_summary()
+            self._run_pending_auto_extract()
+            self._advance_cover_pipeline()
 
     def on_stop(self) -> None:
         if not self.busy:
@@ -9705,6 +10740,13 @@ class App(tk.Tk):
             "按宠物自动分文件夹。",
         )
 
+    def show_shortcuts(self) -> None:
+        dialog = ShortcutHelpDialog(self)
+        try:
+            self.wait_window(dialog)
+        except Exception:
+            pass
+
     def show_about(self) -> None:
         messagebox.showinfo(
             APP_TITLE,
@@ -9767,33 +10809,77 @@ class App(tk.Tk):
             self.refresh_queue_summary()
             if load_after is not None and load_after.animations:
                 self.load_job(load_after)
+            locate = self._auto_locate_after_extract
+            self._auto_locate_after_extract = None
+            if (locate is not None and not canceled and locate.animations
+                    and not self.busy):
+                self._select_queue_job(locate)
+                if self.current_job is not locate:
+                    self.load_job(locate)
+            pipe = self._cover_pipeline
+            if pipe is not None and pipe.get("stage") == "extracting":
+                if canceled:
+                    self._finish_cover_pipeline(canceled=True)
+                else:
+                    pipe["stage"] = "extracted"
+                    self._advance_cover_pipeline()
         elif kind == "preview":
-            _, token, path, native, error = event
-            self._on_preview_ready(token, path, native, error)
+            _, token, path, native, error = event[:5]
+            content_native = event[5] if len(event) >= 6 else native
+            self._on_preview_ready(token, path, native, error, content_native)
         elif kind == "playback_progress":
             _, anim, done, total = event
             self._on_playback_progress(anim, done, total)
         elif kind == "playback_ready":
-            _, anim, paths = event
-            self._on_playback_ready(anim, paths)
+            if len(event) >= 4:
+                _, anim, paths, requested_edge = event[:4]
+            else:
+                _, anim, paths = event
+                requested_edge = None
+            self._on_playback_ready(anim, paths, requested_edge)
         elif kind == "playback_error":
             _, anim, message = event
             self._on_playback_error(anim, message)
+        elif kind == "playback_fit_progress":
+            _, anim, done, total = event
+            if (self.play_requested and not self.playing
+                    and self.current_anim is not None
+                    and anim.path == self.current_anim.path):
+                self.status_var.set(f"正在准备平滑播放帧… {done}/{total}")
+        elif kind == "playback_fit_failed":
+            _, anim, size, message = event
+            self.play_fit_busy_size = None
+            if self.current_anim is None or anim.path != self.current_anim.path:
+                return
+            self.play_fit_failed_size = tuple(size)
+            self.log(f"播放平滑帧生成失败，按原尺寸直接播放：{message}")
+            if self.play_requested:
+                self.start_playback()
         elif kind == "playback_fit_ready":
             _, anim, paths, size = event
+            self.play_fit_busy_size = None
             if self.current_anim is None or anim.path != self.current_anim.path:
                 return
             try:
                 frames = [tk.PhotoImage(file=p) for p in paths]
             except Exception as exc:
                 self.log(f"播放平滑帧加载失败：{exc}")
+                self.play_fit_failed_size = tuple(size)
+                if self.play_requested:
+                    self.start_playback()
                 return
             self.play_fit_frames = frames
             self.play_fit_paths = paths
             self.play_fit_anim = anim.path
             self.play_fit_size = tuple(size)
-            if self.playing:
+            if self.play_requested:
+                self.start_playback()
+            elif self.playing:
                 self._show_play_frame(self.current_frame_index)
+            elif (self.current_anim is not None
+                  and self.preview_exact_seq != self.preview_token):
+                self._show_play_frame(self.current_frame_index)
+                self._update_onion()
         elif kind == "onion":
             _, token, path, error = event
             self._on_onion_ready(token, path, error)
@@ -9905,6 +10991,11 @@ class App(tk.Tk):
                         self._open_png_in_photoshop(quick_path)
                 else:
                     messagebox.showerror(APP_TITLE, "临时导出失败，无法完成复制/打开操作。")
+            pipe = self._cover_pipeline
+            if pipe is not None and pipe.get("stage") == "exporting":
+                self._finish_cover_pipeline(canceled=canceled)
+            elif not canceled and success > 0 and not pending_quick:
+                self._apply_export_after()
             self.refresh_queue_summary()
         elif kind == "material_progress":
             _, dialog, done, total, text = event
@@ -9935,11 +11026,17 @@ class App(tk.Tk):
         elif kind == "material_done":
             (_, dialog, ok, canceled, paths, added, failures, total,
              skipped, failed_tasks) = event
+            pipeline = bool(getattr(dialog, "_pipeline_mode", False))
+            auto_extract = bool(getattr(dialog, "_auto_extract_pending", False))
+            added_jobs: list[SwfJob] = []
             for path in added:
                 try:
                     path_obj = Path(path)
                     if path_obj.is_file() and path_obj.suffix.lower() == ".swf":
                         self.add_job(path_obj)
+                        job = self.jobs.get(str(path_obj.resolve()))
+                        if job is not None:
+                            added_jobs.append(job)
                 except Exception as exc:
                     self.log(f"加入队列失败：{path}：{exc}")
             self.refresh_queue_summary()
@@ -9952,7 +11049,11 @@ class App(tk.Tk):
             if self._dialog_alive(dialog):
                 dialog.on_done(
                     ok, canceled, paths, added, failures, total,
-                    skipped, failed_tasks,
+                    skipped, failed_tasks, pipeline=pipeline,
+                )
+            if not canceled and added_jobs:
+                self._after_download_added(
+                    added_jobs, auto_extract=auto_extract, pipeline=pipeline,
                 )
         elif kind == "fla_heartbeat":
             self.status_var.set(event[1])
@@ -9976,6 +11077,7 @@ class App(tk.Tk):
         self.stop_event.set()
         self.tool.terminate_current()
         self._reset_playback()
+        self._cancel_playback_timers()
         self.cfg.set("output_dir", self.out_dir_var.get())
         self.cfg.set("output_mode", "source" if self.source_mode_var.get() else "custom")
         self.cfg.set("source_subdir", self.source_subdir_var.get().strip() or "导出")
@@ -9997,6 +11099,18 @@ class App(tk.Tk):
         except Exception:
             pass
         self.cfg.set("log_collapsed", bool(getattr(self, "_log_collapsed", False)))
+        self.cfg.set("window_topmost", bool(self.topmost_var.get()))
+        self.cfg.set("compact_mode", bool(self.compact_var.get()))
+        self.cfg.set(
+            "export_after",
+            EXPORT_AFTER_VALUES.get(self.export_after_var.get(), "none"),
+        )
+        try:
+            self.cfg.set("last_queue", [
+                str(job.path) for job in self.job_order if job.path.exists()
+            ])
+        except Exception:
+            pass
         self.cfg.save()
         self.destroy()
 
@@ -11329,7 +12443,14 @@ class MaterialDownloadDialog(tk.Toplevel):
     CONFIRM_DOWNLOAD_THRESHOLD = 20
     PREVIEW_W = 260
     PREVIEW_H = 230
+    RECENT_LIMIT = 200
+    RECENT_TYPE_LABELS = {
+        "pet": "宠物", "skin": "皮肤", "skill": "技能", "map": "地图",
+        "npc": "NPC", "talent": "天赋", "equipment": "装备", "weather": "天气",
+    }
+    TAB_KINDS = ("pet", "skin", "skill", "map", "npc", "other", "recent")
     SORT_LABELS = {
+        "recent": {"time": "时间", "type": "类型", "name": "名称", "id": "编号"},
         "pet": {
             "id": "编号", "name": "名称", "skins": "皮肤",
             "src": "动作 SWF", "icon": "图标 PNG",
@@ -11373,6 +12494,10 @@ class MaterialDownloadDialog(tk.Toplevel):
         self._last_failed_tasks: list[DownloadTask] = []
         self._result_dialog: DownloadResultDialog | None = None
         self._catalog_snapshot: dict | None = None
+        self._auto_extract_pending = False
+        self._pipeline_mode = False
+        self._drag_state: dict | None = None
+        self._recent_search_after = None
         self.worker: MaterialDownloadWorker | None = None
         self.catalog_worker: threading.Thread | None = None
         self.npc_worker: threading.Thread | None = None
@@ -11414,22 +12539,55 @@ class MaterialDownloadDialog(tk.Toplevel):
         self.download_dir_var = tk.StringVar(
             value=str(app.cfg.get("download_dir") or default_material_dir())
         )
-        self.auto_queue_var = tk.BooleanVar(value=True)
-        self.skip_existing_var = tk.BooleanVar(value=True)
-        self.pet_action_var = tk.BooleanVar(value=True)
-        self.pet_preview_var = tk.BooleanVar(value=True)
-        self.pet_icon_var = tk.BooleanVar(value=False)
-        self.pet_skins_var = tk.BooleanVar(value=False)
-        self.npc_preview_var = tk.BooleanVar(value=True)
-        self.map_npc_var = tk.BooleanVar(value=False)
-        self.map_bgm_var = tk.BooleanVar(value=False)
+        opts = app.cfg.get("download_options") or {}
+        if not isinstance(opts, dict):
+            opts = {}
+
+        def _opt(name: str, default: bool) -> bool:
+            value = opts.get(name)
+            return bool(value) if isinstance(value, bool) else default
+
+        self.auto_queue_var = tk.BooleanVar(value=_opt("auto_queue", True))
+        self.skip_existing_var = tk.BooleanVar(value=_opt("skip_existing", True))
+        self.auto_extract_var = tk.BooleanVar(
+            value=bool(app.cfg.get("auto_extract_after_download", True))
+        )
+        self.pet_action_var = tk.BooleanVar(value=_opt("pet_action", True))
+        self.pet_preview_var = tk.BooleanVar(value=_opt("pet_preview", True))
+        self.pet_icon_var = tk.BooleanVar(value=_opt("pet_icon", False))
+        self.pet_skins_var = tk.BooleanVar(value=_opt("pet_skins", False))
+        self.npc_preview_var = tk.BooleanVar(value=_opt("npc_preview", True))
+        self.map_npc_var = tk.BooleanVar(value=_opt("map_npc", False))
+        self.map_bgm_var = tk.BooleanVar(value=_opt("map_bgm", False))
+        history = app.cfg.get("search_history") or {}
+        self._search_history: dict[str, list[str]] = {}
+        if isinstance(history, dict):
+            for key, values in history.items():
+                if isinstance(values, list):
+                    self._search_history[str(key)] = [
+                        str(v) for v in values if isinstance(v, str)
+                    ]
+        self._hist_pos: dict[str, int] = {}
+        self._hist_typed: dict[str, str] = {}
+        recent_raw = app.cfg.get("recent_downloads") or []
+        self._recent_downloads: list[dict] = []
+        if isinstance(recent_raw, list):
+            for record in recent_raw:
+                if isinstance(record, dict) and record.get("kind") and str(record.get("id") or ""):
+                    self._recent_downloads.append(dict(record))
+        self._recent_filtered: list[dict] = []
+        self.recent_search_var = tk.StringVar()
+        self.recent_count_var = tk.StringVar(value="最近下载 0 条")
         self.search_var = tk.StringVar()
         self.skin_search_var = tk.StringVar()
         self.skill_search_var = tk.StringVar()
         self.map_search_var = tk.StringVar()
         self.npc_search_var = tk.StringVar()
         self.other_search_var = tk.StringVar()
-        self.other_type_var = tk.StringVar(value="天赋素材")
+        other_type = str(opts.get("other_type") or "天赋素材")
+        self.other_type_var = tk.StringVar(
+            value=other_type if other_type in ("天赋素材", "装备图标", "天气特效") else "天赋素材"
+        )
         self.map_ids_var = tk.StringVar()
         self.npc_ids_var = tk.StringVar()
         self.pet_quick_var = tk.StringVar(value="all")
@@ -11437,6 +12595,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         self.map_quick_var = tk.StringVar(value="all")
         self.npc_quick_var = tk.StringVar(value="all")
         self._sort_state: dict[str, tuple[str, bool]] = {}
+        self._sort_state["recent"] = ("time", False)
         self.count_var = tk.StringVar(value="宠物列表加载中…")
         self.skin_count_var = tk.StringVar(value="皮肤列表加载中…")
         self.skill_count_var = tk.StringVar(value="技能列表加载中…")
@@ -11468,6 +12627,10 @@ class MaterialDownloadDialog(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.bind("<Control-f>", self._focus_current_search)
         self.bind("<F5>", lambda _e: self.refresh_all_lists())
+        self.bind("<Return>", self._on_enter_key)
+        self.bind("<KP_Enter>", self._on_enter_key)
+        self.recent_search_var.trace_add("write", self._on_recent_search_changed)
+        self._refresh_recent_list()
         self._load_catalog(force=False)
         self._load_npc_catalog(force=False)
         self._schedule_auto_refresh()
@@ -11512,7 +12675,9 @@ class MaterialDownloadDialog(tk.Toplevel):
             font=("Microsoft YaHei UI", 8, "bold"), anchor="w", padx=16, pady=10,
         ).pack(fill="x")
         self._nav_rows: dict[int, dict] = {}
-        nav_labels = ("宠物素材", "宠物皮肤", "技能特效", "地图场景", "NPC 人物", "其他素材")
+        nav_labels = (
+            "宠物素材", "宠物皮肤", "技能特效", "地图场景", "NPC 人物", "其他素材", "最近下载",
+        )
         for idx, label in enumerate(nav_labels):
             row = tk.Frame(sidebar, bg=UI_SIDEBAR, cursor="hand2")
             row.pack(fill="x", padx=8, pady=1)
@@ -11538,7 +12703,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         tips = tk.Frame(sidebar, bg=UI_SIDEBAR)
         tips.pack(side="bottom", fill="x", padx=16, pady=14)
         tk.Label(
-            tips, text="单击预览 · 双击下载", bg=UI_SIDEBAR, fg=UI_FAINT,
+            tips, text="单击预览 · 双击 / 回车下载", bg=UI_SIDEBAR, fg=UI_FAINT,
             font=("Microsoft YaHei UI", 8), anchor="w",
         ).pack(anchor="w")
         tk.Label(
@@ -11554,11 +12719,15 @@ class MaterialDownloadDialog(tk.Toplevel):
         self._build_map_tab(self.notebook)
         self._build_npc_tab(self.notebook)
         self._build_other_tab(self.notebook)
+        self._build_recent_tab(self.notebook)
         for tree in (
             self.pet_tree, self.skin_tree, self.skill_tree,
-            self.map_tree, self.npc_tree, self.other_tree,
+            self.map_tree, self.npc_tree, self.other_tree, self.recent_tree,
         ):
             tree.bind("<Button-3>", lambda e, t=tree: self._show_list_menu(e, t))
+            tree.bind("<ButtonPress-1>", self._on_tree_press, add="+")
+            tree.bind("<B1-Motion>", self._on_tree_drag, add="+")
+            tree.bind("<ButtonRelease-1>", self._on_tree_release, add="+")
         self._build_bottom(outer)
         self._update_nav_style()
         self._update_nav_counts()
@@ -11629,6 +12798,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         counts = (
             len(self.pets), len(self.skins), len(self.skills),
             len(self.maps), len(self.npcs), self._other_nav_count(),
+            len(self._recent_downloads),
         )
         for idx, count in enumerate(counts):
             widgets = rows.get(idx)
@@ -11667,7 +12837,8 @@ class MaterialDownloadDialog(tk.Toplevel):
         for iid in tree.selection():
             tree.selection_remove(iid)
 
-    def _add_search_control(self, parent, var, width: int = 26):
+    def _add_search_control(self, parent, var, width: int = 26,
+                            kind: str | None = None):
         entry = ttk.Entry(parent, textvariable=var, width=width)
         entry.pack(side="left", padx=(4, 2))
         clear_btn = ttk.Button(
@@ -11676,7 +12847,68 @@ class MaterialDownloadDialog(tk.Toplevel):
         )
         clear_btn.pack(side="left", padx=(0, 8))
         ToolTip(clear_btn, "清空搜索")
+        if kind:
+            entry.bind("<Up>", lambda _e: self._on_search_arrow(kind, var, -1))
+            entry.bind("<Down>", lambda _e: self._on_search_arrow(kind, var, 1))
+            ToolTip(entry, "回车：结果只有一条时直接选中并下载；↑ / ↓ 调出最近搜索")
         return entry
+
+    def _record_search(self, kind: str, text: str) -> None:
+        text = (text or "").strip()
+        if not text:
+            return
+        history = self._search_history.setdefault(kind, [])
+        if history and history[0] == text:
+            return
+        if text in history:
+            history.remove(text)
+        history.insert(0, text)
+        del history[20:]
+        self._hist_pos.pop(kind, None)
+        try:
+            self.app.cfg.set("search_history", self._search_history)
+            self.app.cfg.save()
+        except Exception:
+            pass
+
+    def _record_search_for_current_tab(self) -> None:
+        kind = self._current_kind()
+        if kind in (None, "recent"):
+            return
+        var = {
+            "pet": self.search_var, "skin": self.skin_search_var,
+            "skill": self.skill_search_var, "map": self.map_search_var,
+            "npc": self.npc_search_var, "other": self.other_search_var,
+        }.get(kind)
+        if var is not None:
+            self._record_search(kind, var.get())
+
+    def _on_search_arrow(self, kind: str, var, direction: int):
+        history = self._search_history.get(kind) or []
+        if not history:
+            return None
+        position = self._hist_pos.get(kind)
+        current = var.get()
+        if position is None:
+            if direction < 0:
+                if current.strip() and current not in history:
+                    self._hist_typed[kind] = current
+                    position = 0
+                else:
+                    position = (history.index(current) + 1) if current in history else 0
+            else:
+                return None
+        else:
+            position += -direction
+        if position < 0 or position >= len(history):
+            self._hist_pos.pop(kind, None)
+            typed = self._hist_typed.pop(kind, "")
+            if typed and typed != current:
+                var.set(typed)
+            return "break"
+        self._hist_pos[kind] = position
+        var.set(history[position])
+        return "break"
 
     def _add_select_controls(self, parent, tree) -> None:
         ttk.Button(
@@ -11707,6 +12939,7 @@ class MaterialDownloadDialog(tk.Toplevel):
             "map": getattr(self, "map_tree", None),
             "npc": getattr(self, "npc_tree", None),
             "other": getattr(self, "other_tree", None),
+            "recent": getattr(self, "recent_tree", None),
         }.get(kind)
 
     def _refresh_for_kind(self, kind: str) -> None:
@@ -11717,9 +12950,138 @@ class MaterialDownloadDialog(tk.Toplevel):
             "map": self._refresh_map_list,
             "npc": self._refresh_npc_list,
             "other": self._refresh_other_list,
+            "recent": self._refresh_recent_list,
         }[kind]()
 
+    def _current_kind(self) -> str | None:
+        try:
+            index = self.notebook.index(self.notebook.select())
+        except Exception:
+            return None
+        if 0 <= index < len(self.TAB_KINDS):
+            return self.TAB_KINDS[index]
+        return None
+
+    def _current_tree(self):
+        return self._tree_for_kind(self._current_kind() or "")
+
+    def _on_enter_key(self, _event=None):
+        """回车：唯一结果自动选中，然后下载当前分类所选。"""
+        if self.running:
+            return "break"
+        try:
+            widget = self.focus_get()
+        except Exception:
+            widget = None
+        if isinstance(widget, ttk.Combobox):
+            return None
+        tree = self._current_tree()
+        if tree is not None:
+            rows = tree.get_children()
+            if len(rows) == 1 and not tree.selection():
+                tree.selection_set(rows[0])
+                tree.focus(rows[0])
+                tree.see(rows[0])
+        self._record_search_for_current_tab()
+        self.start_download()
+        return "break"
+
+    # -- 拖拽到主窗口队列 ----------------------------------------------
+
+    def _on_tree_press(self, event) -> None:
+        self._drag_state = {
+            "x": event.x_root, "y": event.y_root,
+            "active": False, "sel": None,
+        }
+        tree = event.widget
+        try:
+            self.after_idle(
+                lambda t=tree: self._drag_state is not None
+                and self._drag_state.__setitem__("sel", list(t.selection()))
+            )
+        except Exception:
+            pass
+
+    def _on_tree_drag(self, event) -> None:
+        state = self._drag_state
+        if state is None:
+            return
+        tree = event.widget
+        inside = (0 <= event.x < tree.winfo_width()
+                  and 0 <= event.y < tree.winfo_height())
+        if not state["active"]:
+            if inside:
+                return
+            if abs(event.x_root - state["x"]) + abs(event.y_root - state["y"]) < 14:
+                return
+            selection = state["sel"] or list(tree.selection())
+            if not selection:
+                return
+            state["active"] = True
+            try:
+                tree.selection_set(selection)
+                tree.focus(selection[0])
+            except Exception:
+                pass
+            try:
+                tree.configure(cursor="fleur")
+            except Exception:
+                pass
+            self.status_var.set("拖动中：松开到主窗口即可下载所选素材（松回本窗口取消）")
+        if state["active"]:
+            snapshot = state["sel"] or []
+            if snapshot and set(tree.selection()) != set(snapshot):
+                try:
+                    tree.selection_set(snapshot)
+                except Exception:
+                    pass
+            over = self._pointer_over_main_window(event.x_root, event.y_root)
+            self.status_var.set(
+                "松开鼠标：下载所选到主窗口队列" if over
+                else "拖动中：松开到主窗口即可下载所选素材"
+            )
+
+    def _on_tree_release(self, event) -> None:
+        state = self._drag_state
+        self._drag_state = None
+        if not state or not state["active"]:
+            return
+        tree = event.widget
+        try:
+            tree.configure(cursor="")
+        except Exception:
+            pass
+        self._update_selection_status()
+        if self.running:
+            return
+        if self._pointer_over_main_window(event.x_root, event.y_root):
+            self._record_search_for_current_tab()
+            self.start_download()
+
+    def _pointer_over_main_window(self, x: int, y: int) -> bool:
+        try:
+            app = self.app
+            ax, ay = app.winfo_rootx(), app.winfo_rooty()
+            aw, ah = app.winfo_width(), app.winfo_height()
+            dx, dy = self.winfo_rootx(), self.winfo_rooty()
+            dw, dh = self.winfo_width(), self.winfo_height()
+        except Exception:
+            return False
+        over_app = ax <= x < ax + aw and ay <= y < ay + ah
+        over_dialog = dx <= x < dx + dw and dy <= y < dy + dh
+        return over_app and not over_dialog
+
     def _sort_key_for(self, kind: str, column: str, item: dict):
+        if kind == "recent":
+            if column == "id":
+                return self._num_key(item.get("id"))
+            if column == "name":
+                return self._text_key(item.get("name"))
+            if column == "type":
+                return self._text_key(
+                    self.RECENT_TYPE_LABELS.get(item.get("kind") or item.get("sub"), "")
+                )
+            return self._text_key(item.get("time"))
         if kind == "pet":
             if column == "id":
                 return self._num_key(item.get("id"))
@@ -11824,7 +13186,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         top = ttk.Frame(tab)
         top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         ttk.Label(top, text="搜索：").pack(side="left")
-        self._add_search_control(top, self.search_var, 26)
+        self._add_search_control(top, self.search_var, 26, "pet")
         ttk.Label(
             top, text="单击预览 · Ctrl / Shift 多选 · Ctrl+A 全选",
             foreground="#666",
@@ -11879,6 +13241,16 @@ class MaterialDownloadDialog(tk.Toplevel):
         ttk.Checkbutton(
             opts, text="同时下载对应皮肤（若有）", variable=self.pet_skins_var
         ).pack(side="left")
+        pipeline_btn = ttk.Button(
+            opts, text="⚡ 快速封面", style="Soft.TButton",
+            command=self.start_cover_pipeline,
+        )
+        pipeline_btn.pack(side="right")
+        ToolTip(
+            pipeline_btn,
+            "一键完成：下载动作 SWF → 自动解析 → 导出「待机」首帧\n"
+            "适合批量出封面，中途不再弹窗",
+        )
         quick = ttk.Frame(tab)
         quick.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         ttk.Label(quick, text="快速筛选：", style="Muted.TLabel").pack(side="left")
@@ -11900,7 +13272,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         top = ttk.Frame(tab)
         top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         ttk.Label(top, text="搜索：").pack(side="left")
-        self._add_search_control(top, self.skin_search_var, 26)
+        self._add_search_control(top, self.skin_search_var, 26, "skin")
         ttk.Label(
             top, text="单击预览 · 按皮肤名 / 宠物名 / 编号搜索 · Ctrl+A 全选",
             foreground="#666",
@@ -11952,6 +13324,16 @@ class MaterialDownloadDialog(tk.Toplevel):
         ttk.Checkbutton(
             opts, text="图标 PNG", variable=self.pet_icon_var
         ).pack(side="left")
+        pipeline_btn = ttk.Button(
+            opts, text="⚡ 快速封面", style="Soft.TButton",
+            command=self.start_cover_pipeline,
+        )
+        pipeline_btn.pack(side="right")
+        ToolTip(
+            pipeline_btn,
+            "一键完成：下载动作 SWF → 自动解析 → 导出「待机」首帧\n"
+            "适合批量出封面，中途不再弹窗",
+        )
         ttk.Label(opts, textvariable=self.skin_count_var, foreground="#666").pack(
             side="right"
         )
@@ -12401,6 +13783,211 @@ class MaterialDownloadDialog(tk.Toplevel):
             self.status_var.set(
                 f"已选 {count} 个素材" if count else "单击列表项预览，Ctrl / Shift 多选"
             )
+        elif tab_index == 6:
+            count = len(self.recent_tree.selection())
+            self.status_var.set(
+                f"已选 {count} 条记录，回车或「开始下载」重新下载"
+                if count else "选择记录后可一键重新下载"
+            )
+
+    def _build_recent_tab(self, notebook) -> None:
+        tab = ttk.Frame(notebook, padding=(16, 12))
+        notebook.add(tab, text="最近下载")
+        tab.rowconfigure(1, weight=1)
+        tab.columnconfigure(0, weight=1)
+
+        top = ttk.Frame(tab)
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        ttk.Label(top, text="搜索：").pack(side="left")
+        self._add_search_control(top, self.recent_search_var, 26, "recent")
+        ttk.Label(
+            top, text="记录最近下载过的素材，选中后一键重新下载",
+            foreground="#666",
+        ).pack(side="left")
+
+        body = ttk.Frame(tab)
+        body.grid(row=1, column=0, columnspan=2, sticky="nsew")
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+        self.recent_tree = ttk.Treeview(
+            body,
+            columns=("time", "type", "name", "id"),
+            show="headings",
+            selectmode="extended",
+            height=14,
+        )
+        for key, text, width, anchor in (
+            ("time", "时间", 120, "center"),
+            ("type", "类型", 60, "center"),
+            ("name", "名称", 220, "w"),
+            ("id", "编号", 100, "center"),
+        ):
+            self.recent_tree.heading(
+                key, text=text, command=lambda k=key: self._sort_list_by("recent", k)
+            )
+            self.recent_tree.column(
+                key, width=width, anchor=anchor, stretch=(key == "name")
+            )
+        self.recent_tree.grid(row=0, column=0, sticky="nsew")
+        ysb = ttk.Scrollbar(body, orient="vertical", command=self.recent_tree.yview)
+        ysb.grid(row=0, column=1, sticky="ns")
+        self.recent_tree.configure(yscrollcommand=ysb.set)
+        self.recent_tree.bind("<Double-1>", lambda _e: self.start_download())
+        self.recent_tree.bind(
+            "<<TreeviewSelect>>", lambda _e: self._update_selection_status()
+        )
+        self.recent_tree.bind(
+            "<Control-a>", lambda _e, t=self.recent_tree: self._select_all_tree(t)
+        )
+        self._add_select_controls(top, self.recent_tree)
+
+        opts = ttk.Frame(tab)
+        opts.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Button(
+            opts, text="↻ 重新下载所选", command=self.start_download,
+        ).pack(side="left")
+        ttk.Button(
+            opts, text="移除所选记录", command=self._remove_recent_selected,
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            opts, text="清空记录", command=self._clear_recent,
+        ).pack(side="left", padx=(6, 0))
+        ttk.Label(
+            opts, textvariable=self.recent_count_var, foreground="#666",
+        ).pack(side="right")
+
+    def _on_recent_search_changed(self, *_args) -> None:
+        if self._recent_search_after is not None:
+            try:
+                self.after_cancel(self._recent_search_after)
+            except Exception:
+                pass
+        self._recent_search_after = self.after(180, self._refresh_recent_list)
+
+    def _refresh_recent_list(self) -> None:
+        self._recent_search_after = None
+        query = self.recent_search_var.get().strip().lower()
+        items = self._recent_downloads
+        if query:
+            items = [
+                r for r in items
+                if query in str(r.get("name") or "").lower()
+                or query in str(r.get("id") or "").lower()
+                or query in self.RECENT_TYPE_LABELS.get(r.get("kind") or "", "").lower()
+            ]
+        items = self._apply_list_sort("recent", list(items))
+        self._recent_filtered = items
+        try:
+            self.recent_tree.delete(*self.recent_tree.get_children())
+        except tk.TclError:
+            pass
+        for record in items:
+            type_label = self.RECENT_TYPE_LABELS.get(
+                record.get("kind") or "", ""
+            ) or self.RECENT_TYPE_LABELS.get(record.get("sub") or "", "?")
+            iid = self._recent_iid(record)
+            try:
+                self.recent_tree.insert(
+                    "", "end", iid=iid,
+                    values=(
+                        record.get("time", ""), type_label,
+                        record.get("name", ""), record.get("id", ""),
+                    ),
+                )
+            except tk.TclError:
+                pass
+        if query:
+            self.recent_count_var.set(
+                f"匹配 {len(items)} 条 · 共 {len(self._recent_downloads)} 条记录"
+            )
+        else:
+            self.recent_count_var.set(f"最近下载 {len(items)} 条记录")
+        self._update_nav_counts()
+        self._update_start_button()
+
+    @staticmethod
+    def _recent_iid(record: dict) -> str:
+        return f"{record.get('kind', '')}|{record.get('sub') or ''}|{record.get('id', '')}"
+
+    def _recent_selected(self) -> list[dict]:
+        selected = set(self.recent_tree.selection())
+        return [r for r in self._recent_filtered if self._recent_iid(r) in selected]
+
+    def _remove_recent_selected(self) -> None:
+        selected = {self._recent_iid(r) for r in self._recent_selected()}
+        if not selected:
+            return
+        self._recent_downloads = [
+            r for r in self._recent_downloads
+            if self._recent_iid(r) not in selected
+        ]
+        self._refresh_recent_list()
+        self._save_download_options()
+
+    def _clear_recent(self) -> None:
+        if not self._recent_downloads:
+            return
+        if not messagebox.askyesno(
+            "最近下载", "清空全部最近下载记录？（不会删除已下载的文件）", parent=self
+        ):
+            return
+        self._recent_downloads = []
+        self._refresh_recent_list()
+        self._save_download_options()
+
+    def _record_recent(self, items: list[tuple[str, str, str, str]]) -> None:
+        if not items:
+            return
+        fresh: list[dict] = []
+        seen: set[str] = set()
+        stamp = time.strftime("%m-%d %H:%M")
+        for kind, sub, item_id, name in items:
+            record = {
+                "kind": kind, "sub": sub or "", "id": str(item_id),
+                "name": str(name or item_id), "time": stamp,
+            }
+            key = self._recent_iid(record)
+            if key in seen:
+                continue
+            seen.add(key)
+            fresh.append(record)
+        old_keys = {self._recent_iid(r) for r in fresh}
+        self._recent_downloads = fresh + [
+            r for r in self._recent_downloads
+            if self._recent_iid(r) not in old_keys
+        ]
+        del self._recent_downloads[self.RECENT_LIMIT:]
+        try:
+            self._refresh_recent_list()
+        except Exception:
+            pass
+        self._save_download_options()
+
+    def _save_download_options(self) -> None:
+        try:
+            self.app.cfg.set("download_options", {
+                "auto_queue": bool(self.auto_queue_var.get()),
+                "skip_existing": bool(self.skip_existing_var.get()),
+                "auto_extract": bool(self.auto_extract_var.get()),
+                "pet_action": bool(self.pet_action_var.get()),
+                "pet_preview": bool(self.pet_preview_var.get()),
+                "pet_icon": bool(self.pet_icon_var.get()),
+                "pet_skins": bool(self.pet_skins_var.get()),
+                "npc_preview": bool(self.npc_preview_var.get()),
+                "map_npc": bool(self.map_npc_var.get()),
+                "map_bgm": bool(self.map_bgm_var.get()),
+                "other_type": self.other_type_var.get(),
+            })
+            self.app.cfg.set(
+                "auto_extract_after_download", bool(self.auto_extract_var.get())
+            )
+            self.app.cfg.set("search_history", self._search_history)
+            self.app.cfg.set(
+                "recent_downloads", self._recent_downloads[: self.RECENT_LIMIT]
+            )
+            self.app.cfg.save()
+        except Exception:
+            pass
 
     def _build_skill_tab(self, notebook) -> None:
         tab = ttk.Frame(notebook, padding=(16, 12))
@@ -12411,7 +13998,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         top = ttk.Frame(tab)
         top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         ttk.Label(top, text="搜索：").pack(side="left")
-        self._add_search_control(top, self.skill_search_var, 26)
+        self._add_search_control(top, self.skill_search_var, 26, "skill")
         ttk.Label(
             top, text="按技能名 / 编号 / 说明 / 特效文件搜索 · Ctrl+A 全选",
             foreground="#666",
@@ -12487,7 +14074,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         top = ttk.Frame(tab)
         top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         ttk.Label(top, text="搜索：").pack(side="left")
-        self._add_search_control(top, self.map_search_var, 26)
+        self._add_search_control(top, self.map_search_var, 26, "map")
         ttk.Label(
             top, text="按地图编号 / 场景名称搜索 · Ctrl+A 全选",
             foreground="#666",
@@ -12574,7 +14161,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         type_box.pack(side="left", padx=(4, 8))
         type_box.bind("<<ComboboxSelected>>", self._on_other_type_changed)
         ttk.Label(top, text="搜索：").pack(side="left")
-        self._add_search_control(top, self.other_search_var, 20)
+        self._add_search_control(top, self.other_search_var, 20, "other")
         ttk.Label(
             top, text="单击预览 · Ctrl/Shift 多选 · Ctrl+A 全选",
             foreground="#666",
@@ -12631,7 +14218,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         top = ttk.Frame(tab)
         top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         ttk.Label(top, text="搜索：").pack(side="left")
-        self._add_search_control(top, self.npc_search_var, 26)
+        self._add_search_control(top, self.npc_search_var, 26, "npc")
         ttk.Label(
             top, text="单击预览 · 按编号 / 名称 / 备注搜索 · Ctrl+A 全选",
             foreground="#666",
@@ -12731,6 +14318,15 @@ class MaterialDownloadDialog(tk.Toplevel):
         )
         skip_chk.pack(side="left", padx=(14, 0))
         ToolTip(skip_chk, "目标文件已存在且非空时不重复下载（取消勾选则覆盖重新下载）")
+        auto_extract_chk = ttk.Checkbutton(
+            row1, text="下载完成后自动解析", variable=self.auto_extract_var,
+        )
+        auto_extract_chk.pack(side="left", padx=(14, 0))
+        ToolTip(
+            auto_extract_chk,
+            "下载的 SWF 加入队列后立即自动解包，并自动选中第一个文件\n"
+            "（需同时勾选「下载完成后把 SWF 加入队列」）",
+        )
         ttk.Label(
             row1, text="官方 CDN：res.17roco.qq.com", style="Faint.TLabel",
         ).pack(side="right")
@@ -13353,15 +14949,26 @@ class MaterialDownloadDialog(tk.Toplevel):
         return root
 
     def _launch_download(self, tasks: list[DownloadTask], root: Path,
-                         skip_existing: bool | None = None) -> None:
+                         skip_existing: bool | None = None,
+                         recent: list[tuple[str, str, str, str]] | None = None,
+                         pipeline: bool = False) -> None:
         if not tasks:
             messagebox.showinfo("在线素材下载", "没有可下载的素材。", parent=self)
             return
         self._last_root = root
+        self._pipeline_mode = bool(pipeline)
+        self._auto_extract_pending = bool(
+            self.auto_extract_var.get() and self.auto_queue_var.get()
+        )
+        self._record_recent(recent or [])
+        self._save_download_options()
         self.running = True
         self.stop_event = threading.Event()
         self.progress.configure(maximum=max(1, len(tasks)), value=0)
-        self.status_var.set(f"开始下载 {len(tasks)} 个文件…")
+        self.status_var.set(
+            f"开始下载 {len(tasks)} 个文件"
+            + ("（快速封面模式）" if pipeline else "") + "…"
+        )
         self.start_btn.configure(state="disabled", text="下载中…")
         self.stop_btn.configure(state="normal")
         if skip_existing is None:
@@ -13369,6 +14976,7 @@ class MaterialDownloadDialog(tk.Toplevel):
         self.app.log(
             f"开始在线素材下载：{len(tasks)} 个文件 → {root}"
             + ("（跳过已存在）" if skip_existing else "")
+            + ("（快速封面：下载后自动解析并导出待机首帧）" if pipeline else "")
         )
         self.worker = MaterialDownloadWorker(
             self.app, self, tasks, self.stop_event,
@@ -13441,15 +15049,167 @@ class MaterialDownloadDialog(tk.Toplevel):
         ]
         self._launch_download(tasks, root)
 
-    def start_download(self, *_args) -> None:
-        if self.running:
-            return
-        root = self._prepare_root()
-        if root is None:
-            return
+    def _tasks_for_pets(self, ids, root: Path, add_queue: bool,
+                        recent: list) -> list[DownloadTask]:
+        tasks: list[DownloadTask] = []
+        for pid in ids:
+            pet = self.pets_by_id.get(str(pid))
+            if pet is None:
+                continue
+            folder = root / self._asset_folder_name(pet)
+            self._append_asset_tasks(tasks, pet, folder, pet["name"], add_queue)
+            recent.append(("pet", "", str(pid), pet.get("name")))
+            if self.pet_skins_var.get():
+                for skin in self._pet_skins(pid):
+                    skin_folder = root / self._asset_folder_name(skin)
+                    self._append_asset_tasks(
+                        tasks, skin, skin_folder, skin["name"], add_queue
+                    )
+                    recent.append(("skin", "", skin["id"], skin.get("name")))
+        return tasks
 
+    def _tasks_for_skins(self, ids, root: Path, add_queue: bool,
+                         recent: list) -> list[DownloadTask]:
+        tasks: list[DownloadTask] = []
+        for sid in ids:
+            skin = self.skins_by_id.get(str(sid))
+            if skin is None:
+                continue
+            folder = root / self._asset_folder_name(skin)
+            self._append_asset_tasks(tasks, skin, folder, skin["name"], add_queue)
+            recent.append(("skin", "", str(sid), skin.get("name")))
+        return tasks
+
+    def _tasks_for_skills(self, ids, root: Path, add_queue: bool,
+                          recent: list) -> list[DownloadTask]:
+        tasks: list[DownloadTask] = []
+        seen_src: set[str] = set()
+        for sid in ids:
+            skill = self.skills_by_id.get(str(sid))
+            if skill is None:
+                continue
+            src = str(skill.get("src") or "").strip()
+            if not src or src in seen_src:
+                continue
+            seen_src.add(src)
+            tasks.append(DownloadTask(
+                f"{RESOURCE_BASE}/res/combat/effects/{quote(src)}",
+                root / "技能特效" / src,
+                f"{skill['name']} 技能特效 SWF", add_queue,
+                optional=True,
+            ))
+            recent.append(("skill", "", str(sid), skill.get("name")))
+        return tasks
+
+    def _tasks_for_maps(self, ids, root: Path, add_queue: bool,
+                        recent: list) -> list[DownloadTask]:
+        self._pending_map_tasks = []
+        self._map_tasks(ids, root, add_queue)
+        for mid in ids:
+            item = self.maps_by_id.get(str(mid), {})
+            recent.append(("map", "", str(mid), item.get("name") or f"地图 {mid}"))
+        return list(self._pending_map_tasks)
+
+    def _tasks_for_npcs(self, ids, root: Path, add_queue: bool,
+                        recent: list) -> list[DownloadTask]:
+        tasks: list[DownloadTask] = []
+        for nid in ids:
+            npc_name = self.npcs_by_id.get(str(nid), {}).get("name") or f"NPC {nid}"
+            tasks.append(DownloadTask(
+                f"{RESOURCE_BASE}/res/npc/{nid}/{nid}.swf",
+                root / "NPC" / nid / f"{nid}.swf",
+                f"{npc_name} 动作 SWF", add_queue,
+            ))
+            if self.npc_preview_var.get():
+                tasks.append(DownloadTask(
+                    f"{RESOURCE_BASE}/res/npc/{nid}/preview.png",
+                    root / "NPC" / nid / "preview.png",
+                    f"{npc_name} 预览 PNG", False,
+                ))
+            recent.append(("npc", "", str(nid), npc_name))
+        return tasks
+
+    def _tasks_for_others(self, sub: str, ids, root: Path, add_queue: bool,
+                          recent: list) -> list[DownloadTask]:
+        source = {
+            "talent": self.talents, "equipment": self.equipment,
+            "weather": self.weather,
+        }.get(sub) or []
+        lookup = {str(x.get("id")): x for x in source}
+        tasks: list[DownloadTask] = []
+        for oid in ids:
+            item = lookup.get(str(oid))
+            if item is None:
+                continue
+            name = item.get("name") or oid
+            if sub == "talent":
+                folder = root / "天赋" / f"{int(oid):03d}{safe_name(str(name))}"
+                for suffix, label, keep in (
+                    ("_big.png", "大图 PNG", False),
+                    ("_small.png", "小图 PNG", False),
+                    ("_des.swf", "描述 SWF", add_queue),
+                ):
+                    fname = f"{oid}{suffix}"
+                    tasks.append(DownloadTask(
+                        f"{RESOURCE_BASE}/res/talent/{fname}",
+                        folder / fname,
+                        f"{name} 天赋{label}", keep,
+                        optional=(suffix == "_des.swf"),
+                    ))
+            elif sub == "equipment":
+                fname = f"{item.get('type', '0')}_{oid}.png"
+                tasks.append(DownloadTask(
+                    f"{RESOURCE_BASE}/res/combat/equipments/{fname}",
+                    root / "装备图标" / fname,
+                    f"{name} 装备图标 PNG", False,
+                ))
+            else:
+                src = str(item.get("src") or f"{oid}.swf")
+                tasks.append(DownloadTask(
+                    f"{RESOURCE_BASE}/res/combat/weather/{quote(src)}",
+                    root / "战斗特效" / "weather" / src,
+                    f"{name} 天气特效 SWF", add_queue,
+                    optional=True,
+                ))
+            recent.append((sub, sub, str(oid), name))
+        return tasks
+
+    def _tasks_for_recent(self, root: Path, add_queue: bool, recent: list):
+        records = self._recent_selected()
+        if not records:
+            messagebox.showinfo(
+                "在线素材下载", "请先在最近下载列表里选择记录。", parent=self
+            )
+            return None
+        groups: dict[str, list[str]] = {}
+        for record in records:
+            kind = str(record.get("kind") or "")
+            groups.setdefault(kind, []).append(str(record.get("id")))
+        tasks: list[DownloadTask] = []
+        builders = {
+            "pet": self._tasks_for_pets, "skin": self._tasks_for_skins,
+            "skill": self._tasks_for_skills, "map": self._tasks_for_maps,
+            "npc": self._tasks_for_npcs,
+        }
+        for kind, ids in groups.items():
+            builder = builders.get(kind)
+            if builder is not None:
+                tasks.extend(builder(ids, root, add_queue, recent))
+            elif kind in ("talent", "equipment", "weather"):
+                tasks.extend(
+                    self._tasks_for_others(kind, ids, root, add_queue, recent)
+                )
+        if not tasks:
+            messagebox.showinfo(
+                "在线素材下载", "所选记录对应的素材已不在官方列表中。", parent=self
+            )
+        return tasks
+
+    def _collect_tasks(self, root: Path):
+        """按当前分类的选择生成下载任务；返回 None 表示已经提示过用户。"""
         tab_index = self.notebook.index(self.notebook.select())
         add_queue = bool(self.auto_queue_var.get())
+        recent: list[tuple[str, str, str, str]] = []
         tasks: list[DownloadTask] = []
 
         if tab_index == 0:
@@ -13461,7 +15221,7 @@ class MaterialDownloadDialog(tk.Toplevel):
                 messagebox.showinfo(
                     "在线素材下载", "请先在列表里选择至少一只宠物。", parent=self
                 )
-                return
+                return None
             if not (
                 self.pet_action_var.get()
                 or self.pet_preview_var.get()
@@ -13470,19 +15230,8 @@ class MaterialDownloadDialog(tk.Toplevel):
                 messagebox.showinfo(
                     "在线素材下载", "请至少勾选一种下载内容。", parent=self
                 )
-                return
-            for pid in ids:
-                pet = self.pets_by_id[str(pid)]
-                folder = root / self._asset_folder_name(pet)
-                self._append_asset_tasks(
-                    tasks, pet, folder, pet["name"], add_queue
-                )
-                if self.pet_skins_var.get():
-                    for skin in self._pet_skins(pid):
-                        skin_folder = root / self._asset_folder_name(skin)
-                        self._append_asset_tasks(
-                            tasks, skin, skin_folder, skin["name"], add_queue
-                        )
+                return None
+            tasks = self._tasks_for_pets(ids, root, add_queue, recent)
         elif tab_index == 1:
             ids = [
                 iid for iid in self.skin_tree.selection()
@@ -13492,7 +15241,7 @@ class MaterialDownloadDialog(tk.Toplevel):
                 messagebox.showinfo(
                     "在线素材下载", "请先在皮肤列表里选择至少一个皮肤。", parent=self
                 )
-                return
+                return None
             if not (
                 self.pet_action_var.get()
                 or self.pet_preview_var.get()
@@ -13501,13 +15250,8 @@ class MaterialDownloadDialog(tk.Toplevel):
                 messagebox.showinfo(
                     "在线素材下载", "请至少勾选一种下载内容。", parent=self
                 )
-                return
-            for sid in ids:
-                skin = self.skins_by_id[str(sid)]
-                folder = root / self._asset_folder_name(skin)
-                self._append_asset_tasks(
-                    tasks, skin, folder, skin["name"], add_queue
-                )
+                return None
+            tasks = self._tasks_for_skins(ids, root, add_queue, recent)
         elif tab_index == 2:
             ids = [
                 iid for iid in self.skill_tree.selection()
@@ -13517,23 +15261,11 @@ class MaterialDownloadDialog(tk.Toplevel):
                 messagebox.showinfo(
                     "在线素材下载", "请先在技能列表里选择至少一个技能。", parent=self
                 )
-                return
-            seen_src: set[str] = set()
-            for sid in ids:
-                skill = self.skills_by_id[str(sid)]
-                src = str(skill.get("src") or "").strip()
-                if not src or src in seen_src:
-                    continue
-                seen_src.add(src)
-                tasks.append(DownloadTask(
-                    f"{RESOURCE_BASE}/res/combat/effects/{quote(src)}",
-                    root / "技能特效" / src,
-                    f"{skill['name']} 技能特效 SWF", add_queue,
-                    optional=True,
-                ))
+                return None
+            tasks = self._tasks_for_skills(ids, root, add_queue, recent)
         elif tab_index == 3:
             ids = [
-                iid for iid in self.map_tree.selection()
+                str(iid) for iid in self.map_tree.selection()
                 if str(iid) in self.maps_by_id
             ]
             for extra in self._parse_ids(self.map_ids_var.get()):
@@ -13545,13 +15277,11 @@ class MaterialDownloadDialog(tk.Toplevel):
                     "请在列表里选择地图，或手动输入地图编号（例如 103）。",
                     parent=self,
                 )
-                return
-            self._pending_map_tasks = []
-            self._map_tasks(ids, root, add_queue)
-            tasks = self._pending_map_tasks
+                return None
+            tasks = self._tasks_for_maps(ids, root, add_queue, recent)
         elif tab_index == 4:
             ids = [
-                iid for iid in self.npc_tree.selection()
+                str(iid) for iid in self.npc_tree.selection()
                 if str(iid) in self.npcs_by_id
             ]
             for extra in self._parse_ids(self.npc_ids_var.get()):
@@ -13563,21 +15293,9 @@ class MaterialDownloadDialog(tk.Toplevel):
                     "请在列表里选择 NPC，或手动输入 NPC 编号（例如 145100）。",
                     parent=self,
                 )
-                return
-            for nid in ids:
-                npc_name = self.npcs_by_id.get(str(nid), {}).get("name") or f"NPC {nid}"
-                tasks.append(DownloadTask(
-                    f"{RESOURCE_BASE}/res/npc/{nid}/{nid}.swf",
-                    root / "NPC" / nid / f"{nid}.swf",
-                    f"{npc_name} 动作 SWF", add_queue,
-                ))
-                if self.npc_preview_var.get():
-                    tasks.append(DownloadTask(
-                        f"{RESOURCE_BASE}/res/npc/{nid}/preview.png",
-                        root / "NPC" / nid / "preview.png",
-                        f"{npc_name} 预览 PNG", False,
-                    ))
-        else:
+                return None
+            tasks = self._tasks_for_npcs(ids, root, add_queue, recent)
+        elif tab_index == 5:
             ids = [
                 iid for iid in self.other_tree.selection()
                 if str(iid) in self.other_by_id
@@ -13586,41 +15304,26 @@ class MaterialDownloadDialog(tk.Toplevel):
                 messagebox.showinfo(
                     "在线素材下载", "请先在列表里选择至少一个素材。", parent=self
                 )
-                return
-            kind = self._other_type_kind()
-            for oid in ids:
-                item = self.other_by_id[str(oid)]
-                if kind == "talent":
-                    tname = str(item.get("name") or oid)
-                    folder = root / "天赋" / f"{int(oid):03d}{safe_name(tname)}"
-                    for suffix, label, keep in (
-                        ("_big.png", "大图 PNG", False),
-                        ("_small.png", "小图 PNG", False),
-                        ("_des.swf", "描述 SWF", add_queue),
-                    ):
-                        fname = f"{oid}{suffix}"
-                        tasks.append(DownloadTask(
-                            f"{RESOURCE_BASE}/res/talent/{fname}",
-                            folder / fname,
-                            f"{tname} 天赋{label}", keep,
-                            optional=(suffix == "_des.swf"),
-                        ))
-                elif kind == "equipment":
-                    fname = f"{item.get('type', '0')}_{oid}.png"
-                    tasks.append(DownloadTask(
-                        f"{RESOURCE_BASE}/res/combat/equipments/{fname}",
-                        root / "装备图标" / fname,
-                        f"{item.get('name', oid)} 装备图标 PNG", False,
-                    ))
-                else:
-                    src = str(item.get("src") or f"{oid}.swf")
-                    tasks.append(DownloadTask(
-                        f"{RESOURCE_BASE}/res/combat/weather/{quote(src)}",
-                        root / "战斗特效" / "weather" / src,
-                        f"{item.get('name', oid)} 天气特效 SWF", add_queue,
-                        optional=True,
-                    ))
+                return None
+            tasks = self._tasks_for_others(
+                self._other_type_kind(), ids, root, add_queue, recent
+            )
+        else:
+            tasks = self._tasks_for_recent(root, add_queue, recent)
+            if tasks is None:
+                return None
+        return tasks, recent
 
+    def start_download(self, *_args) -> None:
+        if self.running:
+            return
+        root = self._prepare_root()
+        if root is None:
+            return
+        result = self._collect_tasks(root)
+        if result is None:
+            return
+        tasks, recent = result
         if not tasks:
             messagebox.showinfo("在线素材下载", "没有可下载的素材。", parent=self)
             return
@@ -13634,7 +15337,71 @@ class MaterialDownloadDialog(tk.Toplevel):
                 self.status_var.set("已取消下载")
                 self._update_start_button()
                 return
-        self._launch_download(tasks, root)
+        self._record_search_for_current_tab()
+        self._launch_download(tasks, root, recent=recent)
+
+    def start_cover_pipeline(self) -> None:
+        """快速封面：下载动作 SWF → 自动解析 → 导出「待机」首帧，全程不再弹确认。"""
+        if self.running:
+            return
+        try:
+            tab_index = self.notebook.index(self.notebook.select())
+        except Exception:
+            return
+        if tab_index not in (0, 1):
+            return
+        if tab_index == 0:
+            table, tree, label = self.pets_by_id, self.pet_tree, "宠物"
+        else:
+            table, tree, label = self.skins_by_id, self.skin_tree, "皮肤"
+        ids = [iid for iid in tree.selection() if str(iid) in table]
+        if not ids:
+            messagebox.showinfo(
+                "快速封面", f"请先在列表里选择至少一个{label}。", parent=self
+            )
+            return
+        root = self._prepare_root()
+        if root is None:
+            return
+        recent: list[tuple[str, str, str, str]] = []
+        saved = (
+            self.pet_action_var.get(), self.pet_preview_var.get(),
+            self.pet_icon_var.get(),
+        )
+        self.pet_action_var.set(True)
+        self.pet_preview_var.set(False)
+        self.pet_icon_var.set(False)
+        try:
+            if tab_index == 0:
+                tasks = self._tasks_for_pets(ids, root, True, recent)
+            else:
+                tasks = self._tasks_for_skins(ids, root, True, recent)
+        finally:
+            self.pet_action_var.set(saved[0])
+            self.pet_preview_var.set(saved[1])
+            self.pet_icon_var.set(saved[2])
+        if not tasks:
+            messagebox.showinfo("快速封面", "所选项目没有可下载的动作 SWF。", parent=self)
+            return
+        try:
+            target = self.app._parse_target(silent=True) or int(
+                self.app.cfg.get("target_size", 4096)
+            )
+        except Exception:
+            target = 4096
+        if not messagebox.askyesno(
+            "快速封面",
+            f"将对 {len(ids)} 个{label}自动执行：\n\n"
+            "1. 下载动作 SWF（已存在的文件自动跳过）\n"
+            "2. 自动解析（已有缓存时直接复用）\n"
+            f"3. 导出「待机」首帧（{target}px）到各资源目录的导出文件夹\n\n"
+            "之后在主窗口查看进度，中途可点「停止」。继续吗？",
+            parent=self,
+        ):
+            return
+        self._launch_download(
+            tasks, root, skip_existing=True, recent=recent, pipeline=True,
+        )
 
     def stop_download(self) -> None:
         if self.running:
@@ -13651,10 +15418,12 @@ class MaterialDownloadDialog(tk.Toplevel):
     def on_done(self, ok: bool, canceled: bool, paths: list[Path],
                 added: list[Path], failures: list[str], total: int,
                 skipped: list[Path] | None = None,
-                failed_tasks: list[DownloadTask] | None = None) -> None:
+                failed_tasks: list[DownloadTask] | None = None,
+                pipeline: bool = False) -> None:
         skipped = list(skipped or [])
         failed_tasks = list(failed_tasks or [])
         self.running = False
+        self._auto_extract_pending = False
         self._last_failed_tasks = failed_tasks
         try:
             self.stop_btn.configure(state="disabled")
@@ -13676,6 +15445,12 @@ class MaterialDownloadDialog(tk.Toplevel):
                 f"全部完成：{len(paths)} 个文件"
                 + (f"，跳过 {len(skipped)} 个" if skipped else "")
             )
+        if pipeline and not canceled and not failures:
+            self.status_var.set(
+                f"下载完成：{len(paths)} 个文件，正在主窗口自动解析并导出封面…"
+            )
+            self.app.log("快速封面：下载完成，开始自动解析")
+            return
         summary_lines = [f"成功下载：{len(paths)} 个文件"]
         if skipped:
             summary_lines.append(f"跳过已存在：{len(skipped)} 个")
@@ -13774,10 +15549,12 @@ class MaterialDownloadDialog(tk.Toplevel):
             }
             ids.update(self._parse_ids(self.npc_ids_var.get()))
             return len(ids)
-        return len([
-            iid for iid in self.other_tree.selection()
-            if str(iid) in self.other_by_id
-        ])
+        if tab_index == 5:
+            return len([
+                iid for iid in self.other_tree.selection()
+                if str(iid) in self.other_by_id
+            ])
+        return len(self.recent_tree.selection())
 
     def _update_start_button(self) -> None:
         if not hasattr(self, "start_btn"):
@@ -13821,6 +15598,8 @@ class MaterialDownloadDialog(tk.Toplevel):
         self.app._open_path(root)
 
     def _on_close(self) -> None:
+        self._drag_state = None
+        self._save_download_options()
         if self.running:
             if not messagebox.askyesno(
                 "在线素材下载", "正在下载，停止并关闭窗口？", parent=self
@@ -13850,6 +15629,12 @@ class MaterialDownloadDialog(tk.Toplevel):
             except Exception:
                 pass
             self._manual_npc_after = None
+        if self._recent_search_after is not None:
+            try:
+                self.after_cancel(self._recent_search_after)
+            except Exception:
+                pass
+            self._recent_search_after = None
         for attr in ("_skill_search_after", "_map_search_after", "_other_search_after",
                      "_preview_debounce_after"):
             timer = getattr(self, attr, None)
@@ -13997,6 +15782,81 @@ class DownloadResultDialog(tk.Toplevel):
                 self.on_retry(tasks)
             except Exception:
                 pass
+
+
+class ShortcutHelpDialog(tk.Toplevel):
+    """快捷键一览表。"""
+
+    ROWS = (
+        ("文件", "Ctrl+O", "添加 SWF / FLA"),
+        ("文件", "Ctrl+F", "添加文件夹"),
+        ("文件", "Delete", "从队列移除所选文件"),
+        ("文件", "Ctrl+E", "导出当前帧"),
+        ("文件", "Ctrl+Shift+F", "全局动画搜索"),
+        ("预览", "Space", "播放 / 暂停"),
+        ("预览", "← / →", "上一帧 / 下一帧"),
+        ("预览", "↑ / ↓", "切换上一个 / 下一个动画"),
+        ("预览", "滚轮 / 拖动", "缩放 / 平移画面"),
+        ("预览", "Ctrl + 加号 / 减号", "放大 / 缩小"),
+        ("预览", "Ctrl+0 / Ctrl+1", "适应窗口 / 实际尺寸"),
+        ("预览", "双击预览区", "重置视图"),
+        ("选帧", "F", "收藏 / 取消收藏当前帧"),
+        ("选帧", "Ctrl+[ / Ctrl+]", "设置区段起点 / 终点"),
+        ("选帧", "Esc", "清空动画筛选"),
+        ("导出", "Ctrl+Shift+C", "复制当前帧到剪贴板"),
+        ("导出", "Ctrl+Shift+P", "在 Photoshop 中打开当前帧"),
+        ("导出", "Ctrl+Shift+T", "导出帧接触表"),
+        ("导出", "Ctrl+Shift+L", "导出分层矢量（SVG / FLA）"),
+        ("在线素材下载", "Enter", "下载当前所选（只有一条结果时自动选中）"),
+        ("在线素材下载", "↑ / ↓（搜索框内）", "调出最近搜索"),
+        ("在线素材下载", "Ctrl+F / F5", "聚焦搜索框 / 刷新素材列表"),
+        ("在线素材下载", "Ctrl+A", "全选当前列表"),
+        ("在线素材下载", "拖动列表项到主窗口", "下载所选并加入队列"),
+        ("视图", "视图菜单", "窗口置顶 / 紧凑模式 / 运行日志"),
+    )
+
+    def __init__(self, app):
+        super().__init__(app)
+        apply_window_icon(self)
+        self.configure(bg=UI_BG)
+        self.title("快捷键一览")
+        self.transient(app)
+        self.geometry("680x560")
+        self.minsize(560, 420)
+        try:
+            self.update_idletasks()
+            x = app.winfo_rootx() + max(0, (app.winfo_width() - 680) // 2)
+            y = app.winfo_rooty() + max(0, (app.winfo_height() - 560) // 2)
+            self.geometry(f"+{max(0, x)}+{max(0, y)}")
+        except Exception:
+            pass
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+        self.tree = ttk.Treeview(
+            body, columns=("group", "keys", "desc"),
+            show="headings", selectmode="browse",
+        )
+        for key, text, width in (
+            ("group", "分类", 110), ("keys", "快捷键", 190), ("desc", "功能", 330),
+        ):
+            self.tree.heading(key, text=text)
+            self.tree.column(key, width=width, anchor="w", stretch=(key == "desc"))
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        ysb = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
+        ysb.grid(row=0, column=1, sticky="ns")
+        self.tree.configure(yscrollcommand=ysb.set)
+        for row in self.ROWS:
+            self.tree.insert("", "end", values=row)
+
+        buttons = ttk.Frame(body)
+        buttons.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        ttk.Button(
+            buttons, text="关闭", style="Accent.TButton", command=self.destroy,
+        ).pack(side="right")
 
 
 class PresetDialog(tk.Toplevel):
@@ -14219,6 +16079,9 @@ class SettingsDialog(tk.Toplevel):
         self.source_subdir_var = tk.StringVar(value=app.source_subdir_var.get())
         self.target_var = tk.StringVar(value=str(app.cfg.get("target_size", 4096)))
         self.crop_mode_var = tk.StringVar(value=app.crop_mode_var.get())
+        self.name_template_var = tk.StringVar(
+            value=str(app.cfg.get("export_name_template") or "")
+        )
 
         body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
@@ -14262,8 +16125,18 @@ class SettingsDialog(tk.Toplevel):
         ttk.Entry(body, textvariable=self.animate_var, width=62).grid(row=8, column=1, sticky="ew")
         ttk.Button(body, text="浏览", command=self._browse_animate).grid(row=8, column=2, padx=4)
 
+        ttk.Label(body, text="导出文件名模板：").grid(row=9, column=0, sticky="w", pady=4)
+        ttk.Entry(body, textvariable=self.name_template_var, width=62).grid(
+            row=9, column=1, sticky="ew"
+        )
+        ttk.Label(
+            body,
+            text="留空用默认规则；可用 {name} 动画名、{sprite} Sprite ID、{frame} 帧号、{size} 尺寸",
+            foreground="#666",
+        ).grid(row=10, column=1, columnspan=2, sticky="w")
+
         buttons = ttk.Frame(body)
-        buttons.grid(row=9, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+        buttons.grid(row=11, column=0, columnspan=3, sticky="ew", pady=(12, 0))
         ttk.Button(buttons, text="自动检测", command=self._auto_detect).pack(side="left")
         ttk.Button(buttons, text="测试", command=self._test).pack(side="left", padx=4)
         ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
@@ -14271,7 +16144,7 @@ class SettingsDialog(tk.Toplevel):
 
         self.result_var = tk.StringVar(value="")
         ttk.Label(body, textvariable=self.result_var, foreground="#666").grid(
-            row=10, column=0, columnspan=3, sticky="w", pady=(8, 0)
+            row=12, column=0, columnspan=3, sticky="w", pady=(8, 0)
         )
 
     def _browse_ffdec(self) -> None:
@@ -14402,6 +16275,18 @@ class SettingsDialog(tk.Toplevel):
         self.app.cfg.set(
             "crop_mode", CROP_MODE_VALUES.get(self.crop_mode_var.get(), "raw")
         )
+        template = self.name_template_var.get().strip()
+        if template:
+            try:
+                template.format(name="x", sprite=1, frame=1, size=1, file="x")
+            except Exception:
+                messagebox.showerror(
+                    "设置",
+                    "文件名模板无效：只能使用 {name} {sprite} {frame} {size} {file} 这些占位符。",
+                    parent=self,
+                )
+                return
+        self.app.cfg.set("export_name_template", template)
         self.app.cfg.save()
 
         self.app.tool = Toolchain(self.app.cfg)
